@@ -12903,9 +12903,32 @@ def render_races(day, date):
                      key='save_'+race_key(date,race), disabled=bool(save_reasons)):
             path=f"predictions/{date.year}/{rec['race_id']}.json"
             try:
+                # Ver9.7: freeze the actual save-time metadata, not a later market update.
+                saved97 = datetime.datetime.now(datetime.timezone.utc)
+                if trio_snapshot_kind(race, saved97.astimezone(TRIO_JST)) != '発走前取得':
+                    raise RuntimeError('予定発走時刻以降の確定保存は禁止です')
+                m97 = re.search(r"発走時刻\s*[:：]\s*(\d{1,2})時\s*(\d{1,2})分", str(race.get('heading_raw', '')))
+                if not m97:
+                    raise RuntimeError('予定発走時刻を確認できません')
+                start97 = datetime.datetime.combine(date, datetime.time(int(m97[1]), int(m97[2])), tzinfo=TRIO_JST)
+                rec['saved_at_utc'] = saved97.isoformat()
+                rec['scheduled_start_jst'] = start97.isoformat()
+                rec['snapshot_schema'] = 'ver9.7-save-evidence'
+                rec['market_at_save'] = {}
+                for kind97, key97 in [('win','win_market_snapshots'),('trio','trio_market_snapshots')]:
+                    snap97 = st.session_state.get(key97, {}).get(str(rec['netkeiba_race_id']))
+                    if not snap97 or snap97.get('timing') != '発走前取得':
+                        continue
+                    try:
+                        t97 = datetime.datetime.fromisoformat(snap97['fetched_at'])
+                        if t97.tzinfo is None or not t97 <= saved97 or not t97 < start97 or str(snap97.get('race_date')) != date.isoformat():
+                            continue
+                        rec['market_at_save'][kind97] = {**snap97, 'market': {'-'.join(map(str,k)) if isinstance(k,tuple) else str(k):v for k,v in snap97.get('market',{}).items()}}
+                    except (ValueError, TypeError, KeyError):
+                        continue
                 if put_record(path,rec):
                     stored,_=get_record(path)
-                    if not stored or stored.get('models')!=rec.get('models'):
+                    if not stored or stored != json.loads(json.dumps(rec, ensure_ascii=False, allow_nan=False)):
                         raise RuntimeError('GitHub読み戻しで保存内容を照合できません')
                     st.success('両モデルの4頭・指数・根拠を保存し、照合しました。')
                 else:
