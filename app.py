@@ -49,11 +49,10 @@ st.title("🏇 JRA 黄金パターン AI ダッシュボード【年次補正時
 with st.sidebar:
     st.header("⚙️ 設定")
     min_coverage = st.slider("最低過去走データ保有率 (%)", 50, 100, 75, 5)
-    min_confidence = st.slider("推奨最低評価点（的中確率ではありません）", 40, 95, 90, 5)
-    max_recommendations = st.slider("1日あたりの指数候補表示上限（購入数ではありません）", 1, 5, 5)
+    min_confidence = st.slider("推奨最低評価点", 40, 95, 90, 5)
+    max_recommendations = st.slider("1日あたりの指数候補表示上限", 1, 5, 5)
     min_top_history = st.slider("上位4頭の最低過去走数", 1, 4, 4)
     min_top_dirt = st.slider("上位4頭の最低ダート経験馬数（旧AI）／能力根拠数（新AI）", 2, 4, 4)
-    st.caption('新AIはダート年次時計と芝→ダート暫定根拠を区別し、どちらも能力根拠として数えます。ダート実績と混同しません。')
     bet_unit = st.number_input("1点あたりの金額 (円)", min_value=100, max_value=10000, value=100, step=100, key="box_unit")
     if st.button("🔄 Google Driveデータを更新（直接取得は保持）"):
         # 過去走と3連複の直接取得済みデータは消さない。
@@ -10820,8 +10819,6 @@ def going_restore_overrides(races):
 
 def going_refresh_ui(races):
     with st.expander("🌧️ 当日のダート馬場｜取得・反映",expanded=False):
-        st.caption("当日のJRA発表値を優先。netkeibaの馬場欄も確認し、新旧は公表時刻で比較します。天気予報は使いません。"
-                   "発走前の未固定予想にのみ反映し、固定済み4頭と保存済みの判定は変更しません。")
         if st.button("🔄 当日のダート馬場を再取得して新AIへ反映",key="going_live_refresh",use_container_width=True):
             with st.spinner("当日のダート馬場を確認中..."):
                 report=going_update_races(races,refetch_netkeiba=True)
@@ -12411,7 +12408,7 @@ if mobile_saved:
     load_diagnostics.append(f"スマホ直接取得：{len(mobile_saved)}ダートレース / "
                             f"{st.session_state.get('mobile_scrape_meta',{}).get('fetched_at','')} JST")
 
-with st.sidebar.expander("📡 データ取得診断", expanded=bool(load_errors)):
+with st.sidebar.expander("📡 データ取得診断", expanded=False):
     excluded_summary = summarize_history_exclusions(all_loaded_races)
     st.info(f"予想から除外済み：当日以降 {excluded_summary['当日以降']}走 / 日付不明 {excluded_summary['日付不明']}走")
     for msg in load_diagnostics:
@@ -12419,7 +12416,7 @@ with st.sidebar.expander("📡 データ取得診断", expanded=bool(load_errors
     for msg in load_errors:
         st.error(msg)
 
-with st.sidebar.expander("📂 Excelファイルから読み込む（代替）"):
+with st.sidebar.expander("📂 Excelファイルから読み込む（代替）", expanded=False):
     uploaded_sat = st.file_uploader("土曜日のExcel", type=["xlsx"], key="sat_xlsx")
     uploaded_sun = st.file_uploader("日曜日のExcel", type=["xlsx"], key="sun_xlsx")
     for upload, day in ((uploaded_sat, "土曜日開催"), (uploaded_sun, "日曜日開催")):
@@ -12440,10 +12437,7 @@ if st.session_state.get("drive_refresh_notice"):
 # GitHub直接取得データの自動復元エラーは session_state に保存。画面通知は省略。
 if st.session_state.get("mobile_scraped_races"):
     saved_meta = st.session_state.get("mobile_scrape_meta", {})
-    st.info(f"📌 予想の使用データ：直接取得 {saved_meta.get('date','日付不明')} "
-            f"（{len(st.session_state['mobile_scraped_races'])}ダートレース / "
-            f"過去走{len(st.session_state.get('mobile_histories', []))}件）。"
-            "条件変更・Drive更新でも保持します。")
+    st.caption(f"直接取得 {saved_meta.get('date','日付不明')} ｜ {len(st.session_state['mobile_scraped_races'])}R ｜ 過去走{len(st.session_state.get('mobile_histories', []))}件")
 
 settings = {"min_coverage": min_coverage,
     "min_confidence": min_confidence, "max_recommendations": max_recommendations,
@@ -12465,7 +12459,7 @@ sat_date = source_date("土曜日開催")
 sun_date = source_date("日曜日開催")
 special_date = (source_date("指定日開催") if any(r.get("day_label") == "指定日開催" for r in all_loaded_races)
                 else None)
-with st.sidebar.expander("📅 更新データの開催日確認", expanded=True):
+with st.sidebar.expander("📅 更新データの開催日確認", expanded=False):
     for day_label, expected in (("土曜日開催", sat_date), ("日曜日開催", sun_date)):
         records = [r for r in all_loaded_races if r.get("day_label") == day_label]
         dates = sorted({str(r.get("race_date") or "不明") for r in records})
@@ -12474,7 +12468,6 @@ with st.sidebar.expander("📅 更新データの開催日確認", expanded=True
             st.success(f"自動設定：{expected.isoformat()}")
         else:
             st.error("開催日未確定：予想の確定保存を停止")
-st.sidebar.caption("日付の手入力は不要です。Google Driveの内容を更新したら『最新データを再取得』を押してください。")
 
 
 def render_races(day, date):
@@ -12483,13 +12476,11 @@ def render_races(day, date):
     source_races = [r for r in all_loaded_races if r.get("day_label") == day]
     mismatches = [r for r in source_races if r.get("race_date") != date]
     # Source audit: show the actual races parsed from the chosen day's workbook.
-    with st.expander("🔎 読み込み元のレース一覧（確認用）", expanded=True):
-        st.caption("ここはGitHubの保存履歴ではなく、選択日のスプレッドシートから取得した内容です。")
+    with st.expander("🔎 読み込み元のレース一覧（確認用）", expanded=False):
         st.dataframe(pd.DataFrame([{"開催日": str(r.get("race_date") or "不明"), "競馬場": r.get("course"), "R": r.get("race_no"), "レース名": r.get("race_name"), "ダート判定": bool(r.get("is_dirt_race")), "元シート": r.get("sheet_name")} for r in source_races]), hide_index=True, use_container_width=True)
-        st.caption("レースの芝・ダート判定は読み込み元のコース情報に従います。特定のレース番号を日付だけで除外しません。")
     unverified = [r for r in source_races if r.get("horse_numbers_unverified")]
     if unverified:
-        st.warning(f"{len(unverified)}レースでExcelの馬番が空欄です。出走順の仮番号で指数を参考計算しますが、実際の馬番との一致が確認できないため、買い目と予想の確定保存は停止します。")
+        st.warning(f'馬番未確認：{len(unverified)}R（確定保存不可）')
     if not source_races:
         st.error(f"{day}: 読み込みレース0件です。Google Driveの参照先・公開設定、またはExcelの形式を確認してください。")
         return
@@ -12506,8 +12497,6 @@ def render_races(day, date):
     day_jockeys=[_jm_rider_name(h.get('jockey')) for rr in source_races for h in rr.get('horses',[])]
     known_profiles=_jm_style_database([],date)
     matched_names=sum(bool(n and n in known_profiles) for n in day_jockeys)
-    st.caption(f'騎手データ（{date:%Y-%m-%d}）：出走{len(day_jockeys)}頭／今回騎手名あり{sum(bool(n) for n in day_jockeys)}頭／'
-               f'ウマピア履歴照合{matched_names}頭。乗り替わりでは馬の過去の位置取りと比較します。')
     day_refresh_key=f'jm_refresh_displayed_{date:%Y%m%d}_{day}'
     if st.button(f'🏇 {date:%m/%d}の騎手履歴を再取得して新AIへ反映',key=day_refresh_key,use_container_width=True):
         try:
@@ -12540,12 +12529,10 @@ def render_races(day, date):
                 f"馬×騎手タイプ{last_report.get('horse_jockey_style_scored',0)}頭、"
                 f"中立{last_report.get('neutral_horses',0)}頭。")
         if last_report.get('errors'):
-            with st.expander('騎手情報の照合・保存に失敗した理由'):
+            with st.expander('騎手情報の照合・保存に失敗した理由', expanded=False):
                 for reason in last_report['errors'][:20]:st.write(reason)
-    if datetime.datetime.now(TRIO_JST).date()>date and (last_report or st.session_state.get('_jm_day_profile_metadata',{}).get(date.isoformat(),{}).get('post_event_reanalysis')):
-        st.caption('過去日付の騎手データを後日再取得した参考解析です。発走前に保存された予想の検証成績には加えません。')
     # 年次時計が欠損した馬を直すため、候補から外れたレースもここで選択できる。
-    with st.expander('🛠 過去走・年次補正時計を修復（予想確定前に確認）'):
+    with st.expander('🛠 過去走・年次補正時計を修復（予想確定前に確認）', expanded=False):
         saved_for_day=[r for r in (st.session_state.get('mobile_scraped_races') or [])
                        if r.get('race_date')==date and r.get('is_dirt_race')]
         options={str(r.get('netkeiba_race_id')):r for r in saved_for_day if r.get('netkeiba_race_id')}
@@ -12558,8 +12545,7 @@ def render_races(day, date):
             target=options[choice]
             miss=[int(h['horse_no']) for h in target.get('horses',[])
                   if h.get('year_clock_time_score') is None]
-            st.caption('ダート年次補正時計がない馬番：'+(', '.join(map(str,miss)) if miss else 'なし')+
-                       '。JRA芝実績だけの馬は別欄の「芝→ダート暫定評価」で比較します。')
+            st.caption('ダート時計未算出：'+(', '.join(map(str,miss)) if miss else 'なし'))
             if miss:
                 states=[]
                 for h in target.get('horses',[]):
@@ -12570,7 +12556,7 @@ def render_races(day, date):
                                       f"{h.get('year_clock_reference_state') or '未評価'}"
                                       + (f"／芝暫定{h['turf_transfer_score']:.2f}点（{h.get('turf_transfer_run_count',0)}走）" if h.get('turf_transfer_score') is not None else '')
                                       + (f"（{reasons}）" if reasons else ''))
-                with st.expander('未評価の理由（過去走未取得と芝・地方履歴を区別）'):
+                with st.expander('未評価の理由（過去走未取得と芝・地方履歴を区別）', expanded=False):
                     for msg in states:st.write(msg)
             do_all=st.checkbox('参考：このレースの全馬の過去走を再検証',value=False,
                                key='repair_all_'+date.isoformat())
@@ -12601,60 +12587,28 @@ def render_races(day, date):
                 st.caption('各馬の再取得結果')
                 for line in report['details']:
                     st.write(line)
-    if datetime.datetime.now(TRIO_JST).date()>date:
-        st.caption('過去開催日の時計再計算は事後検証用です。発走前の確定予想として新規保存しません。')
     selected, excluded = choose_dual(day)
     # Always show source races even if the model screens them out.
     source_dirt = [r for r in source_races if r.get("is_dirt_race")]
     st.caption(f"読み込み元のダートレース：{len(source_dirt)}件（東京 {sum(r.get('course') == '東京' for r in source_dirt)}件）")
-    st.info(f"指数からの候補 {len(selected)} レース・除外 {len(excluded)} レース（購入確定ではありません）")
+    st.caption(f"候補 {len(selected)}R／除外 {len(excluded)}R")
     
     try:
         _, results_dict = read_all_history()
     except Exception as history_error:
         results_dict = st.session_state.get("last_good_history", ({}, {}))[1]
-        st.warning("GitHub履歴の取得に失敗しました。前回取得済みの結果があれば参考表示します（最新ではない可能性があります）: " + str(history_error))
+        st.warning('GitHub履歴取得失敗：'+str(history_error))
 
-    with st.expander("除外レースと理由"):
+    with st.expander("除外レースと理由", expanded=False):
         for name, reason in excluded:
             st.write(name, "：", reason)
-    # 芝転向馬が多いレースは推奨評価90点に届かなくても分析できる。
-    # この表示は推奨・買い目確定・ROI集計には使わず、未検証の探索結果と区別。
-    research=[]
-    for rr in source_dirt:
-        if not any(h.get('turf_transfer_histories') for h in rr.get('horses',[])):
-            continue
-        rd=model_frames(rr)['新AI']
-        transfers=rd[rd.get('ability_evidence_type',pd.Series(dtype=object)).eq('芝→ダート暫定評価')]
-        if not transfers.empty:
-            research.append((rr,rd,transfers))
-    if research:
-        with st.expander(f"🧪 芝→ダート挑戦馬の試験評価（{len(research)}レース・推奨判定と別）", expanded=True):
-            st.caption('単勝人気は能力評価に未使用。芝での好走がダートでも再現する保証はありません。'
-                       'レースの評価点90に届かなくても参考比較できますが、ここから予想は自動保存されません。')
-            for rr,rd,transfers in research:
-                st.markdown('**'+rr.get('race_name','対象レース')+'**')
-                ranking=rd[['horse_no','name','ai_score','idx_rank','ability_evidence_type']].head(4)
-                st.caption('暫定混合上位4頭：'+', '.join(f"{int(row.horse_no)}番{row.name}" for row in ranking.itertuples(index=False)))
-                details=[]
-                for _,h in transfers.iterrows():
-                    details.append({'馬番':int(h['horse_no']),'馬名':h['name'],
-                                    '単勝人気（採点に未使用）':h.get('pop_rank'),
-                                    '新AI順位':int(h['idx_rank']),
-                                    '新AI比較指数':round(float(h['ai_score']),2),
-                                    '芝暫定指数':h.get('turf_transfer_score'),
-                                    '芝根拠走数':int(h.get('turf_transfer_run_count') or 0),
-                                    '根拠区分':h.get('turf_transfer_confidence'),
-                                    '今回条件':f"{rr.get('course')}ダ{rr.get('target_distance')}m"})
-                st.dataframe(pd.DataFrame(details),hide_index=True,use_container_width=True)
-                st.caption('ダート年次時計を算出したことにはしません。暫定指数と通常指数は別の根拠体系です。')
     if not selected:
-        st.warning("推奨対象レースはありません。試験評価がある場合は上記を確認してください。")
+        st.caption("対象レースなし")
         return
     for race, evaluations in selected:
         st.subheader("🏇 " + race["race_name"])
         if race.get("horse_numbers_unverified"):
-            st.warning("馬番が空欄のExcelです。以下の順位は仮の出走順であり、実際の馬番ではありません。予想確定保存は無効です。")
+            st.warning('馬番未確認：確定保存不可')
         
         r_key = race_key(date, race)
         res_data = results_dict.get(r_key)
@@ -12667,12 +12621,10 @@ def render_races(day, date):
             top = [int(x) for x in df.head(4)["horse_no"]]
             with col:
                 st.markdown("**" + label + "**")
-                if label == "新AI":
-                    st.caption("Ver4.7：年次補正時計55%／距離15%／馬場10%／騎手相性20%。上がり・着差の単独加点なし。確率ではない")
                 
                 if ev["metrics"]:
                     score_val = ev["metrics"].get("score", 0)
-                    st.markdown(f"<span style='color: #f6e05e; font-weight: bold;'>🌟 信頼度（評価点）：{score_val}点</span>", unsafe_allow_html=True)
+                    st.markdown(f"<span style='color: #f6e05e; font-weight: bold;'>🌟 評価点：{score_val}点</span>", unsafe_allow_html=True)
 
                 formatted_top = []
                 for num in top:
@@ -12690,26 +12642,25 @@ def render_races(day, date):
                     combos_str = " ／ ".join("-".join(map(str, c)) for c in combos)
                     st.markdown(f"**3連複4点**： `{combos_str}`")
 
-                st.caption("選考通過" if ev["metrics"] else "選考対象外：" + str(ev["reason"]))
+                st.caption('選考対象外：'+str(ev['reason'])) if not ev['metrics'] else None
 
         # 単勝・3連複の価格と市場人気は内部処理にのみ使用。
         # ユーザー指定によりオッズ一覧・3連複人気表は画面表示しない。
-        with st.expander("両モデルの全馬指数・買い目"):
+        with st.expander("両モデルの全馬指数・買い目", expanded=False):
             for label, ev in evaluations.items():
                 df = ev["df"]
                 st.markdown("**" + label + "**")
                 top = sorted(int(x) for x in df.head(4)["horse_no"])
                 if label == "新AI" and ev.get('metrics') is None and yc_unassessed_horses(df):
                     top = []
-                    st.warning("選考対象外：ダート時計も芝転向の暫定根拠もない馬がいます。"
-                               "根拠のない馬を最下位にして4頭を繰り上げ選出しません。")
+                    st.warning('能力根拠不足')
                 if not top:
-                    st.write("新AI：能力根拠不足のため買い目は出しません。")
+                    st.write('買い目なし')
                 elif race.get("horse_numbers_unverified"):
-                    st.write("馬番未確認：買い目は表示しません。指数は参考値です。")
+                    st.write('馬番未確認：買い目なし')
                 else:
                     st.markdown("3連複4点： " + green_combo_html(list(itertools.combinations(top, 3)), placed_set), unsafe_allow_html=True)
-                cols = [c for c in ["horse_no", "name", "ai_score", "ability_evidence_type", "turf_transfer_score", "turf_transfer_run_count", "turf_transfer_confidence", "turf_transfer_reason", "ai_score_before_yearclock", "ai_score_yearclock25_before", "distance_score", "going_score_applied", "going_matched_runs", "going_evaluation_reason", "jockey", "jockey_score", "jockey_score_applied", "jockey_type", "horse_running_style", "jockey_scoring_method", "jockey_similarity", "jockey_evidence_runs", "evidence_coverage", "time_score", "time_score_before_yearclock", "year_clock_jra_dirt_total", "year_clock_jra_dirt_examined", "year_clock_last_jra_dirt_date", "year_clock_run_count", "year_clock_primary_run_count", "year_clock_fallback_run_count", "year_clock_reference_state", "year_clock_unmatched_reasons", "year_clock_adv_sec1000_mean", "idx_rank"] if c in df.columns]
+                cols = [c for c in ["horse_no", "name", "ai_score", "ability_evidence_type", "turf_transfer_score", "ai_score_before_yearclock", "ai_score_yearclock25_before", "distance_score", "going_score_applied", "going_matched_runs", "going_evaluation_reason", "jockey", "jockey_score", "jockey_score_applied", "jockey_type", "horse_running_style", "jockey_scoring_method", "jockey_similarity", "jockey_evidence_runs", "evidence_coverage", "time_score", "time_score_before_yearclock", "year_clock_jra_dirt_total", "year_clock_jra_dirt_examined", "year_clock_last_jra_dirt_date", "year_clock_run_count", "year_clock_primary_run_count", "year_clock_fallback_run_count", "year_clock_reference_state", "year_clock_unmatched_reasons", "year_clock_adv_sec1000_mean", "idx_rank"] if c in df.columns]
                 if label == "旧AI":
                     cols = [c for c in cols if c in {"horse_no","name","jockey","ai_score","idx_rank"}]
                 display_df = df[cols].copy()
@@ -12718,7 +12669,7 @@ def render_races(day, date):
                     "name": "馬名",
                     "ai_score": label + "指数",
                     "ability_evidence_type": "能力根拠区分",
-                    "turf_transfer_score": "芝→ダート暫定指数（時計ではない）",
+                    "turf_transfer_score": "芝転向指数",
                     "turf_transfer_run_count": "JRA芝根拠走数",
                     "turf_transfer_confidence": "芝転向根拠の充足度",
                     "turf_transfer_reason": "芝転向の根拠",
@@ -12788,18 +12739,10 @@ def render_races(day, date):
                 if '騎手タイプ' in display_df.columns:
                     display_df['騎手タイプ']=display_df['騎手タイプ'].fillna('ウマピア未照合')
                 styled = green_placed_rows(display_df, placed_set, number_col='馬番')
-                if label == "旧AI":
-                    st.caption("旧AIの指数には騎手相性を使いません。騎手相性は下の新AIで確認できます。")
                 if label == "新AI":
-                    st.caption("新AIはダート年次補正時計55%・距離15%・馬場10%・騎手20%。"
-                               "JRAダート未経験馬のみ、55%の時計枠を芝実績の暫定能力に置換（時計換算ではない）。"
-                               "芝転向評価は未検証で、馬場は中立50点。指数は的中確率ではありません。")
                     confirmed_going=going_effective(race)
-                    st.caption(f"今回のダート馬場：{confirmed_going or '未確認'}"
-                               + (f" ｜ {race.get('going_source') or '読み込み元'}"
-                                  f" ｜ 確認 {race.get('going_checked_at') or '時刻記録なし'}" if confirmed_going else "")
-                               + " ｜ 馬場適性は直近4走の同じダート馬場だけで採点。")
-                    with st.expander("🏇 騎手相性の根拠・乗り替わりタイプ比較"):
+                    st.caption(f"ダート馬場：{confirmed_going or '未確認'}")
+                    with st.expander("🏇 騎手相性の根拠・乗り替わりタイプ比較", expanded=False):
                         jockey_rows=[]
                         for _,hr in df.iterrows():
                             jockey_rows.append({"馬番":int(hr['horse_no']),"馬名":hr.get('name'),
@@ -12817,15 +12760,12 @@ def render_races(day, date):
                         st.dataframe(pd.DataFrame(jockey_rows),hide_index=True,use_container_width=True)
                         reason_counts=pd.Series([str(v or '不明') for v in df.get('jockey_scoring_method',pd.Series(dtype=str))]).value_counts()
                         scored_count = int(pd.to_numeric(df['jockey_score'],errors='coerce').notna().sum()) if 'jockey_score' in df else 0
-                        st.caption(f"騎手相性の根拠あり {scored_count}/{len(df)}頭。残りは中立50点です。")
+                        st.caption(f'騎手相性根拠あり：{scored_count}/{len(df)}頭')
                         if not df.empty and scored_count==0:
-                            st.warning('このレースは騎手相性の根拠が0頭です。騎手データ不足のまま全馬50点で暫定評価しています。'
-                                       '上の「騎手履歴を再取得」で、ウマピアの照合結果を確認できます。')
+                            st.warning('騎手相性根拠なし（全馬50点）')
                         if not reason_counts.empty:
                             st.caption('騎手評価の理由別頭数：'+', '.join(f'{k} {v}頭' for k,v in reason_counts.items()))
-                        st.caption("馬の過去ダートでの位置取りと、ウマピア騎乗履歴から算出した今回騎手のタイプを比較します。"
-                                   "人馬コンビの過去実績があれば従来評価を優先します。少数例は中立に近づけます。")
-                    with st.expander("⏱️ 年次補正時計の根拠（各馬の過去走）"):
+                    with st.expander("⏱️ 年次補正時計の根拠（各馬の過去走）", expanded=False):
                         evidence_rows = []
                         for _,hr in df.iterrows():
                             for item in (hr.get('year_clock_evidence') or []):
@@ -12840,39 +12780,17 @@ def render_races(day, date):
                         if evidence_rows:
                             st.dataframe(pd.DataFrame(evidence_rows),hide_index=True,use_container_width=True)
                         else:
-                            st.warning("同条件の基準時計に照合できた過去走はありません。時計は採点していません。")
-                        turf_rows=[]
-                        for _,hr in df.iterrows():
-                            for obs in hr.get('turf_transfer_evidence') or []:
-                                turf_rows.append({'馬番':int(hr['horse_no']),'馬名':hr.get('name'),
-                                                  '過去芝走日':obs['date'],'距離m':obs['distance'],
-                                                  '着順':obs['rank'],'頭数':obs['field'],
-                                                  '着差秒':obs.get('margin'),'クラス':obs.get('class'),
-                                                  '芝内能力':obs.get('ability'),'今回距離への近さ':obs.get('distance_fit'),
-                                                  '備考':'JRAダート時計ではない'})
-                        if turf_rows:
-                            st.markdown('**芝→ダート初挑戦の暫定評価根拠（発走前の芝成績だけ）**')
-                            st.dataframe(pd.DataFrame(turf_rows),hide_index=True,use_container_width=True)
-                            st.caption('芝とダートの時計を直接換算せず、着順・着差・明示クラス・距離適合を使う仮説。'
-                                       '新AIの4頭BOXに影響するため、従来版との的中率・回収率比較が必要です。')
+                            st.caption('時計根拠なし')
                         missing = [{"馬番":int(hr['horse_no']),"馬名":hr.get('name'),
                                     "非採用理由":" / ".join(hr.get('year_clock_unmatched_reasons') or [])}
                                    for _,hr in df.iterrows() if hr.get('year_clock_unmatched_reasons')]
                         if missing:
                             st.dataframe(pd.DataFrame(missing),hide_index=True,use_container_width=True)
-                        st.caption("毎走の開催年より前の同条件（競馬場×距離×馬場×クラス）だけを比較。"
-                                   "8戦以上は厳密基準、4〜7戦は少標本の代替基準（指数を50点へ縮約）。"
-                                   "4戦未満、クラス不明、走破時計不明は無理に推計しません。"
-                                   "2026年の参照基準に2026年の着順・時計を使用しません。")
                 st.dataframe(styled, hide_index=True, use_container_width=True)
-                if placed_set:
-                    st.caption("緑色＝結果登録済みの3着以内馬。的中した3連複組合せも緑色で表示します。")
         detected_date = race.get("race_date")
         verified = detected_date == date
         save_timing = trio_snapshot_kind(race, datetime.datetime.now(TRIO_JST))
         pre_start = save_timing == "発走前取得"
-        if not pre_start:
-            st.caption(f"確定保存不可：{save_timing}。結果を知った後のデータを事前予想に混ぜません。")
         # ダート時計か、実測芝走に基づく暫定評価が全馬に必要。発走後の事前保存は禁止。
         save_reasons=[]
         if not verified or detected_date!=date:
@@ -12884,9 +12802,6 @@ def render_races(day, date):
         if race.get('horse_numbers_unverified',False):
             save_reasons.append('馬番未検証')
         missing_all=yc_unassessed_horses(evaluations['新AI']['df'])
-        if missing_all:
-            st.warning('能力根拠不足の馬番：'+','.join(map(str,missing_all))+
-                       '。未評価馬との能力比較は不完全です。欠損を埋めず、この状態を記録して保存します。')
         try:
             rec=dual_snapshot(date,race,evaluations,settings)
             for label in ('旧AI','新AI'):
@@ -12896,9 +12811,7 @@ def render_races(day, date):
             rec=None
             save_reasons.append('保存用データ生成失敗：'+str(exc)[:150])
         if save_reasons:
-            st.warning('確定保存できない理由：'+'／'.join(save_reasons))
-            if missing_all:
-                st.caption('能力根拠の欠落は保存記録に残ります。出走馬の評価不足は引き続き確認してください。')
+            st.caption('確定保存不可：'+'／'.join(save_reasons))
         if st.button('💾 旧AI・新AIの予想を同時に確定保存',
                      key='save_'+race_key(date,race), disabled=bool(save_reasons)):
             path=f"predictions/{date.year}/{rec['race_id']}.json"
@@ -12930,17 +12843,16 @@ def render_races(day, date):
                     stored,_=get_record(path)
                     if not stored or stored != json.loads(json.dumps(rec, ensure_ascii=False, allow_nan=False)):
                         raise RuntimeError('GitHub読み戻しで保存内容を照合できません')
-                    st.success('両モデルの4頭・指数・根拠を保存し、照合しました。')
+                    st.success('予想保存・照合完了')
                 else:
-                    st.warning('このレースはすでに保存済みです。既存の発走前記録を上書きしません。')
+                    st.caption('保存済み')
             except Exception as e:
                 st.error('保存失敗：'+str(e))
         # Retrospective snapshots are deliberately isolated from pre-race history.
         # They never overwrite an existing prediction or affect official ROI.
         if r_key in results_dict:
-            with st.expander("🧪 新AIの事後検証を別保存（正式成績には加算しない）"):
-                st.caption("結果確定後に表示した新AIの4頭を、事後検証として別フォルダに記録します。旧AI・既存の予想JSONは変更しません。")
-                retro_confirm = st.checkbox("事後検証であり、事前確定予想ではないことを確認", key="retro_confirm_"+race_key(date,race))
+            with st.expander("🧪 新AIの事後検証", expanded=False):
+                retro_confirm = st.checkbox("事後検証を確認", key="retro_confirm_"+race_key(date,race))
                 if st.button("新AIの事後検証を保存", key="retro_save_"+race_key(date,race), disabled=(not retro_confirm or race.get("horse_numbers_unverified", False))):
                     try:
                         rec = dual_snapshot(date, race, evaluations, settings)
@@ -12955,9 +12867,9 @@ def render_races(day, date):
                                      "model_version": APP_VERSION}
                             path = f"retrospective/{date.year}/{rec['race_id']}.json"
                             if put_record(path, retro):
-                                st.success("事後検証として別保存しました。正式な新AI成績には加算されません。")
+                                st.success('事後検証保存完了')
                             else:
-                                st.info("このレースの事後検証は保存済みです。上書きしません。")
+                                st.info('事後検証保存済み')
                     except Exception as exc:
                         st.error("事後検証の保存に失敗: " + str(exc))
         st.divider()
@@ -13384,8 +13296,7 @@ def trio_store_snapshot_github(snapshots, diagnostics):
 # 端末にはPython/Colab不要。処理はStreamlitサーバー側で実行される。
 # ============================================================
 st.subheader("📱 出走表・過去成績を取得")
-st.caption(f"🔧 アプリ版: {APP_VERSION} ｜ 取得エンジン: {MOBILE_FETCH_BUILD}")
-st.caption("日付指定で出走表・過去走・ウマピアの当日騎手履歴・市場データをまとめて取得し、騎手相性20％まで自動再計算します。")
+st.caption("画面版：Ver9.7.2")
 default_mobile_date = datetime.datetime.now(TRIO_JST).date()
 if st.session_state.get("mobile_scrape_meta", {}).get("date"):
     try:
@@ -13488,15 +13399,12 @@ if st.button("📲 出走表＋過去成績＋ウマピア騎手を一括取得"
         st.rerun()
     except Exception as exc:
         st.error(f"直接取得に失敗しました：{type(exc).__name__}: {exc}")
-        st.info("netkeibaのアクセス制限・HTML変更・ネットワーク障害の可能性があります。" 
-                "既存のDrive読み込みは引き続き利用できます。")
 
 if st.session_state.get("mobile_persist_status"):
     message = st.session_state["mobile_persist_status"]
     (st.warning if message.startswith("⚠️") else st.success)(message)
 
 with st.expander("🏇 ウマピア｜騎手タイプの照合・再取得", expanded=False):
-    st.caption("ウマピアの開催日前の騎乗履歴から位置取りタイプを算出。人馬コンビ実績がない場合に馬の脚質と照合します。")
     public_races=st.session_state.get('mobile_scraped_races') or []
     available_races={str(r.get('netkeiba_race_id')):r for r in public_races if r.get('netkeiba_race_id')}
     if available_races:
@@ -13524,19 +13432,19 @@ with st.expander("🏇 ウマピア｜騎手タイプの照合・再取得", exp
                 st.dataframe(pd.DataFrame([{'騎手':n,'ウマピア由来タイプ':v['type'],'比較騎乗数':v['rides']}
                                           for n,v in sorted(matching.items())]),hide_index=True,use_container_width=True)
             if report.get('errors'):
-                with st.expander('取得・照合できなかった理由'):
+                with st.expander('取得・照合できなかった理由', expanded=False):
                     for line in report['errors'][:25]:
                         st.write(line)
     else:
         st.caption('先に出走表と過去成績を取得してください。')
 
 
-with st.expander("🏇 騎手取得・分析の診断／不足分の再取得", expanded=True):
+with st.expander("🏇 騎手取得・分析の診断／不足分の再取得", expanded=False):
     saved_races=st.session_state.get('mobile_scraped_races') or []
     entries=st.session_state.get('mobile_entries') or []
     histories=st.session_state.get('mobile_histories') or []
     if not saved_races:
-        st.info('騎手の自動取得と乗り替わり判定には、上のスマホ直接取得で出走表・過去走を取得してください。Google DriveのExcelに騎手列がなければ補完できません。')
+        st.info('先に出走表・過去走を取得してください。')
     else:
         current=sum(bool(_jm_rider_name(r.get('騎手'))) for r in entries)
         past=sum(bool(_jm_rider_name(r.get('騎手'))) for r in histories)
@@ -13561,12 +13469,12 @@ with st.expander("🏇 騎手取得・分析の診断／不足分の再取得", 
                                             "馬名":horse.get('name'),"状態":"出馬表の騎手名未取得",
                                             "取得状況":e.get('騎手取得元') or '騎手欄を識別できず'})
         if current_missing:
-            st.warning(f'今回騎手名の欠損：{len(current_missing)}頭。騎手名とレース・馬番を照合して再取得してください。')
+            st.warning(f'騎手名未取得：{len(current_missing)}頭')
             st.dataframe(pd.DataFrame(current_missing),hide_index=True,use_container_width=True)
         if current<len(entries) or past<len(histories):
-            st.warning('騎手データが不足しています。現在の新AIでは評価不能な騎手を中立50点として扱っています。')
+            st.warning('騎手データ不足')
         else:
-            st.success('取得した出走馬と過去走には騎手名があります。ただし各騎手のタイプを評価できるかは騎乗件数によります。')
+            st.success('騎手名取得済み')
         examples=[]
         for race in saved_races:
             for h in race.get('horses',[]):
@@ -13581,8 +13489,6 @@ with st.expander("🏇 騎手取得・分析の診断／不足分の再取得", 
                                  '騎手相性の根拠':h.get('jockey_scoring_method')})
         if examples:
             st.dataframe(pd.DataFrame(examples),hide_index=True,use_container_width=True)
-        st.caption('騎手タイプはウマピアの通過順位から算出した位置取りの傾向で、騎手の総合技量とは異なります。'
-                   '騎手情報だけを後日補完した過去レースは、発走前の独立検証データには扱いません。')
         if st.button('🔄 騎手名・4角位置の不足分を再取得（オッズ・固定4頭は保持）',key='jockey_refresh_only'):
             if not isinstance(target_date,datetime.date):
                 st.error('開催日を確定できません。更新を停止しました。')
@@ -13623,7 +13529,7 @@ with st.expander("🏇 騎手取得・分析の診断／不足分の再取得", 
             st.warning(warning)
 
 
-with st.expander("📥 手元に保存した完全データJSONから復元"):
+with st.expander("📥 手元に保存した完全データJSONから復元", expanded=False):
     backup_upload = st.file_uploader("予想復元データ.json を選択", type=["json"], key="mobile_upload_backup")
     if backup_upload is not None and st.button("このバックアップを復元", key="mobile_restore_local"):
         try:
@@ -13633,7 +13539,7 @@ with st.expander("📥 手元に保存した完全データJSONから復元"):
         except Exception as exc:
             st.error(f"バックアップの解析に失敗: {type(exc).__name__}: {exc}")
 
-with st.expander("📂 過去に直接取得した日付をGitHubから復元"):
+with st.expander("📂 過去に直接取得した日付をGitHubから復元", expanded=False):
     manual_restore_date = st.date_input("復元する開催日", value=mobile_selected_date, key="mobile_restore_date")
     if st.button("この日付の直接取得データを復元", key="restore_mobile_by_date"):
         try:
@@ -13653,18 +13559,14 @@ if st.session_state.get("mobile_fetch_message"):
                f"当日以降の履歴除外 {meta.get('excluded_today_or_later',0)}件 / "
                f"新馬（履歴対象外） {meta.get('debut_horses',0)}頭 / "
                f"非新馬の履歴取得失敗 {meta.get('history_errors',0)}頭")
-    if meta.get("debut_horses", 0):
-        st.info(f"新馬戦の{meta['debut_horses']}頭は過去走の取得対象から除外しました。"
-                "過去走保有率を上げるための架空データは作らず、新馬戦の指数予想は引き続き対象外です。")
     if meta.get("history_errors", 0) and not meta.get("past_runs", 0):
         st.error("過去成績が全頭取得できていません。履歴からの予想は行わず、診断ZIPをご確認ください。")
     elif meta.get("history_errors", 0):
-        st.warning(f"新馬戦以外で過去成績の取得に失敗した馬が{meta['history_errors']}頭います。欠損は予想に使っていません。")
+        st.warning(f"過去走取得失敗：{meta['history_errors']}頭")
     if meta.get("history_zero_non_debut", 0):
-        st.info(f"新馬戦以外で過去走0件の馬が{meta['history_zero_non_debut']}頭います。"
-                "本当に出走経験がない場合と、取得できなかった場合を診断CSVで確認できます。")
+        st.info(f"過去走0件（新馬以外）：{meta['history_zero_non_debut']}頭")
     if meta.get("trio_races", 0) == 0:
-        st.warning("3連複市場データは取得できませんでした。出走表と履歴は保存されています。")
+        st.warning('3連複オッズ未取得')
     # GitHubの保存権限がない場合でも、同じ形式を手元に保存できる。
     try:
         import gzip
@@ -13688,15 +13590,12 @@ if st.session_state.get("mobile_fetch_message"):
                        mime="application/zip", use_container_width=True,
                        key="mobile_download_all")
     if st.session_state.get("mobile_diagnostics"):
-        with st.expander("スマホ直接取得の成功・失敗診断"):
+        with st.expander("スマホ直接取得の成功・失敗診断", expanded=False):
             st.dataframe(pd.DataFrame(st.session_state["mobile_diagnostics"]),
                          hide_index=True, use_container_width=True)
 
 st.divider()
 st.subheader("🏇 単勝・3連複オッズ／人気を一括取得・更新")
-st.caption("現在表示中のレースを対象に単勝・3連複を同時更新します。"
-           "出走表と過去走は再取得せず保持し、更新に失敗した市場データも前回分を消しません。"
-           "指数には単勝人気・オッズを使いません。")
 for market_key, default in (
     ("win_market_snapshots", {}), ("win_market_errors", []), ("win_market_diagnostics", []),
     ("trio_market_snapshots", {}), ("trio_market_errors", []), ("trio_market_diagnostics", []),
@@ -14026,8 +13925,8 @@ with t3:
             ids = sorted((k for k, rec in predictions.items() if valid_result_race(rec)), reverse=True)
             if len(ids) < len(predictions):
                 rejected = [rec for rec in predictions.values() if not valid_result_race(rec)]
-                st.warning(f"開催日・ダート対象の照合に合わない履歴 {len(rejected)} 件を結果入力候補から除外しました。GitHubの履歴は削除していません。")
-                with st.expander("結果登録から除外した履歴と理由"):
+                st.warning(f'結果登録対象外：{len(rejected)}件')
+                with st.expander("結果登録から除外した履歴と理由", expanded=False):
                     for rec in rejected:
                         st.write(f"{rec.get('race_date')} {rec.get('race_name')}: 同日の元シートに一致するダートレースがない、または解析できていません")
             if not ids:
@@ -14048,11 +13947,11 @@ with t3:
                     for k, v in zip(fields, initial + [initial_payout]):
                         st.session_state[k] = v
                     st.session_state["confirmed_" + rid] = False
-                st.info("確定結果を入力欄に反映しました。内容を確認して保存してください。")
+                st.info('結果取得済み')
                 st.caption(f"[取得元の結果・払戻を確認]({draft['source_url']})")
             fetchable = not old and not draft and result_can_fetch(rid,pred,all_loaded_races)
             if not old and not draft and not fetchable:
-                st.caption("発走前、または開催を確認できないレースは結果を取得できません。")
+                st.caption('結果取得不可')
             for field, default in zip(fields, initial+[initial_payout]):
                 if field not in st.session_state and default is not None:
                     st.session_state[field] = default
@@ -14070,7 +13969,7 @@ with t3:
                 submitted = st.form_submit_button("✏️ 訂正して保存" if old else "💾 確定結果を保存")
             if fetch_result and fetchable:
                 if any(v is not None for v in (a,b,c,payout)):
-                    st.warning("入力済みの値は上書きしません。取得するには結果の４欄を空欄にしてください。")
+                    st.warning('入力済み。再取得には4欄を空欄にしてください。')
                 else:
                     try:
                         path = f"results/{pred['race_date'][:4]}/{rid}.json"
@@ -14126,7 +14025,6 @@ with t4:
         predictions, results = read_all_history()
         records = []
         legacy_count = sum(1 for pred in predictions.values() if not pred.get("models") and len(pred.get("top4", [])) == 4)
-        st.caption(f"旧形式の確定予想 {legacy_count}件を旧AIとして読み込みました（元のJSONは変更しません）。")
         for rid, pred in predictions.items():
             result = results.get(rid)
             models = pred.get("models") or {"旧AI": {"top4": pred.get("top4", []), "eligible": True}}
@@ -14156,7 +14054,6 @@ with t4:
                     "結果登録": n, "的中率": f"{hits/n*100:.1f}%" if n else "—",
                     "回収率": f"{paid/stake*100:.1f}%" if stake else "—", "損益": paid-stake if n else None})
             st.dataframe(pd.DataFrame(summary), hide_index=True, use_container_width=True)
-            st.caption("旧形式の確定予想は旧AIとして集計します。新AIは保存済み予想のみ集計し、結果確定後の再計算は過去成績に含めません。")
             paired = df_hist[df_hist["モデル"].isin(["旧AI", "新AI"]) & df_hist["状態"].isin(["的中", "不的中"])]
             both_ids = paired.groupby("レースID")["モデル"].nunique()
             paired = paired[paired["レースID"].isin(both_ids[both_ids == 2].index)]
