@@ -9547,7 +9547,7 @@ def dirt_model(horses, target_distance=None, target_going=None, target_date=None
         horse['year_clock_fallback_run_count']=sum(z.get('reference_type')=='代替基準' for z in evaluations)
         horse['year_clock_reference_state']=('厳密基準あり' if horse['year_clock_primary_run_count']
                                             else ('代替基準のみ' if evaluations else
-                                                  ('参照基準・クラス情報不足' if clock_runs else 'JRAダート過去走なし')))
+                                                  ('参照基準・クラス情報不足' if clock_runs else ('過去走未取得・未確認' if not horse.get('history_count') else 'JRAダート過去走なし'))))
         horse['year_clock_adv_sec1000_mean']=(round(float(np.mean([z['adv_sec1000'] for z in evaluations])),3) if evaluations else None)
         horse['year_clock_adv_sec1000_best']=(round(float(max(z['adv_sec1000'] for z in evaluations)),3) if evaluations else None)
         horse['year_clock_unmatched_reasons']=list(dict.fromkeys(reasons))
@@ -10966,6 +10966,11 @@ def mobile_horse_histories(soup, horse_id, target_date, limit=None):
     """競走成績専用ページを解析。列位置が変わっても検証して誤データを除外する。"""
     tables = soup.select("table.db_h_race_results, table[class*='db_h_race_results']")
     if not tables:
+        # クラス名変更時も、競走成績の必須見出しが揃う表だけを採用。
+        tables = [t for t in soup.select('table') if any(
+            all(k in [mobile_visible_text(c).strip() for c in tr.find_all(['th','td'], recursive=False)]
+                for k in ('日付','距離','着順','頭数','タイム')) for tr in t.select('tr'))]
+    if not tables:
         title = mobile_visible_text(soup.title)[:60] if soup.title else "タイトルなし"
         raise RuntimeError(f"競走成績テーブルなし（専用URLの応答内容を確認：{title}）")
 
@@ -11097,6 +11102,15 @@ def mobile_horse_histories(soup, horse_id, target_date, limit=None):
             row["日付"] = run_date.isoformat()
             row["馬場"] = going_normalize(row.get("馬場")) or ""
             row["馬ID"] = horse_id
+            if headers and len(headers) == len(cells) and "レース名" in headers:
+                race_cell = cells[headers.index("レース名")]
+                grade_tokens = []
+                for img in race_cell.select('img[alt]'):
+                    token = norm(img.get('alt',''))
+                    if re.fullmatch(r'G[123ⅠⅡⅢ]|Jpn[123ⅠⅡⅢ]|OP|L|リステッド|オープン', token):
+                        grade_tokens.append(token)
+                if grade_tokens:
+                    row['レース名'] = str(row.get('レース名','')) + ' ' + ' '.join(grade_tokens)
             # テーブル位置が変わっても騎手リンクで補完可能。騎手名を推測しない。
             jockey_link = tr.select_one('a[href*="/jockey/"], a[href*="jockey_id="]')
             jockey_cell = tr.select_one('td.Jockey, td[class*="Jockey"]')
@@ -11132,6 +11146,24 @@ def mobile_horse_histories(soup, horse_id, target_date, limit=None):
     return data, excluded_today, excluded_undated
 
 
+def mobile_fetch_verified_histories(hid, target_date):
+    """戦績専用ページが空・解析不能の場合は同じ馬IDの個体ページを確認する。"""
+    errors = []
+    for url in (f'https://db.netkeiba.com/horse/result/{hid}/',
+                f'https://db.netkeiba.com/horse/{hid}/'):
+        try:
+            soup = mobile_get_soup(url, tries=2)
+            rows, skip_day, skip_unknown = mobile_horse_histories(soup, hid, target_date)
+            if not rows:
+                raise RuntimeError('開催日前の解析可能な競走成績が0件')
+            for row in rows:
+                row['過去走取得元'] = url
+            return rows, skip_day, skip_unknown
+        except Exception as exc:
+            errors.append(url + ': ' + str(exc))
+    raise RuntimeError(' / '.join(errors))
+
+
 def mobile_history_run_string(r):
     # 元のExcel履歴パーサーに渡すための文字列（指数ロジックは変更しない）。
     distance = unicodedata.normalize("NFKC", r.get("距離", ""))
@@ -11148,8 +11180,8 @@ def mobile_history_run_string(r):
     field = r.get("頭数", "")
     field_m = re.search(r"\d{1,2}", str(field))
     field_text = f"{field_m.group(0)}頭" if field_m else ""
-    last3f = unicodedata.normalize("NFKC", r.get("上り", ""))
-    margin = unicodedata.normalize("NFKC", r.get("着差", ""))
+    last3f = unicodedata.normalize("NFKC", str(r.get("上り") or ""))
+    margin = unicodedata.normalize("NFKC", str(r.get("着差") or ""))
     margin_text = f"({margin})" if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", margin) else ""
     going = going_normalize(r.get("馬場")) or ""
     course = re.sub(r"[^一-龥ぁ-んァ-ン]", "", r.get("開催", ""))
@@ -11251,8 +11283,7 @@ def mobile_repair_race_histories(target_date, race_id, force_all=False):
     new_by_id = {}
     for h,hid,entry in wanted:
         try:
-            soup = mobile_get_soup(f'https://db.netkeiba.com/horse/result/{hid}/',tries=2)
-            rows, skip_today, skip_undated = mobile_horse_histories(soup,hid,target_date)
+            rows, skip_today, skip_undated = mobile_fetch_verified_histories(hid,target_date)
             if not rows:
                 raise RuntimeError('発走前の有効な過去成績が見つかりません')
             for row in rows:
@@ -11382,8 +11413,7 @@ def mobile_fetch_date(target_date, min_race=1, max_race=12):
     def fetch_horse(one):
         hid, entry = one
         try:
-            horse_soup = mobile_get_soup(f"https://db.netkeiba.com/horse/result/{hid}/", tries=2)
-            run_list, excluded_today, excluded_unknown = mobile_horse_histories(horse_soup, hid, target_date)
+            run_list, excluded_today, excluded_unknown = mobile_fetch_verified_histories(hid,target_date)
             for run in run_list:
                 run["馬名"] = entry["馬名"]
             return hid, run_list, excluded_today, excluded_unknown, ""
@@ -12303,8 +12333,7 @@ def mobile_refresh_jockey_data(races, entries, histories, target_date):
             need.append(hid)
     def fetch_one(hid):
         try:
-            soup=mobile_get_soup(f'https://db.netkeiba.com/horse/result/{hid}/',tries=2)
-            fresh,_,_=mobile_horse_histories(soup,hid,target_date)
+            fresh,_,_=mobile_fetch_verified_histories(hid,target_date)
             return hid,fresh,None
         except Exception as ex:
             return hid,[],f'{type(ex).__name__}: {str(ex)[:95]}'
@@ -12618,38 +12647,8 @@ def render_races(day, date):
     with st.expander("除外レースと理由"):
         for name, reason in excluded:
             st.write(name, "：", reason)
-    # 芝転向馬が多いレースは推奨評価90点に届かなくても分析できる。
-    # この表示は推奨・買い目確定・ROI集計には使わず、未検証の探索結果と区別。
-    research=[]
-    for rr in source_dirt:
-        if not any(h.get('turf_transfer_histories') for h in rr.get('horses',[])):
-            continue
-        rd=model_frames(rr)['新AI']
-        transfers=rd[rd.get('ability_evidence_type',pd.Series(dtype=object)).eq('芝→ダート暫定評価')]
-        if not transfers.empty:
-            research.append((rr,rd,transfers))
-    if research:
-        with st.expander(f"🧪 芝→ダート挑戦馬の試験評価（{len(research)}レース・推奨判定と別）", expanded=True):
-            st.caption('単勝人気は能力評価に未使用。芝での好走がダートでも再現する保証はありません。'
-                       'レースの評価点90に届かなくても参考比較できますが、ここから予想は自動保存されません。')
-            for rr,rd,transfers in research:
-                st.markdown('**'+rr.get('race_name','対象レース')+'**')
-                ranking=rd[['horse_no','name','ai_score','idx_rank','ability_evidence_type']].head(4)
-                st.caption('暫定混合上位4頭：'+', '.join(f"{int(row.horse_no)}番{row.name}" for row in ranking.itertuples(index=False)))
-                details=[]
-                for _,h in transfers.iterrows():
-                    details.append({'馬番':int(h['horse_no']),'馬名':h['name'],
-                                    '単勝人気（採点に未使用）':h.get('pop_rank'),
-                                    '新AI順位':int(h['idx_rank']),
-                                    '新AI比較指数':round(float(h['ai_score']),2),
-                                    '芝暫定指数':h.get('turf_transfer_score'),
-                                    '芝根拠走数':int(h.get('turf_transfer_run_count') or 0),
-                                    '根拠区分':h.get('turf_transfer_confidence'),
-                                    '今回条件':f"{rr.get('course')}ダ{rr.get('target_distance')}m"})
-                st.dataframe(pd.DataFrame(details),hide_index=True,use_container_width=True)
-                st.caption('ダート年次時計を算出したことにはしません。暫定指数と通常指数は別の根拠体系です。')
     if not selected:
-        st.warning("推奨対象レースはありません。試験評価がある場合は上記を確認してください。")
+        st.warning("推奨対象レースはありません。")
         return
     for race, evaluations in selected:
         st.subheader("🏇 " + race["race_name"])
