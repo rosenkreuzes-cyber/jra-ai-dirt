@@ -12160,7 +12160,7 @@ def mobile_read_github(target_date=None):
 # ============================================================
 COMMON_DAILY_SCHEMA = 1
 COMMON_DAILY_ROOT = 'research_daily'
-COMMON_DAILY_BUILD = '20261129-all-dirt-results-v1'
+COMMON_DAILY_BUILD = '20261129-dirt-only-results-v2'
 
 
 def common_json(value):
@@ -12178,7 +12178,27 @@ def common_path(day):
 
 
 def common_empty(day):
-    return {'schema':COMMON_DAILY_SCHEMA,'date':day.isoformat(),'races':{},'discovery':[], 'discovery_log':[], 'discovery_verified':False}
+    return {'schema':COMMON_DAILY_SCHEMA,'date':day.isoformat(),'races':{},'discovery':[], 'discovery_log':[], 'discovery_verified':False,'excluded_non_dirt':[], 'unverified_ids':{}}
+
+def common_dirt_only(rec):
+    # 旧版の日別DBも読込時にダート専用へ正規化する。芝・障害はIDのみ除外記録に保持。
+    out=common_json(rec)
+    excluded=set(out.get('excluded_non_dirt',[]))
+    unknown=dict(out.get('unverified_ids',{}))
+    dirt={}
+    for rid,row in out.get('races',{}).items():
+        surface=row.get('surface')
+        if surface=='ダート':dirt[rid]=row
+        elif surface in ('芝','障害'):excluded.add(rid)
+        else:unknown[rid]=row.get('last_error') or 'コース未確認'
+    for rid in out.get('discovery',[]):
+        if rid not in dirt and rid not in excluded:unknown.setdefault(rid,'コース未確認')
+    excluded.difference_update(dirt)
+    out['races']=dirt
+    out['discovery']=sorted(dirt)
+    out['excluded_non_dirt']=sorted(excluded)
+    out['unverified_ids']={rid:reason for rid,reason in unknown.items() if rid not in dirt and rid not in excluded}
+    return out
 
 
 def common_read(day):
@@ -12187,13 +12207,15 @@ def common_read(day):
         return common_empty(day),sha
     if rec.get('schema')!=COMMON_DAILY_SCHEMA or rec.get('date')!=day.isoformat() or not isinstance(rec.get('races'),dict):
         raise ValueError('共通研究DBの形式・日付不一致')
-    return rec,sha
+    return common_dirt_only(rec),sha
 
 
 def common_merge(old,new):
     if old['date']!=new['date']:
         raise ValueError('開催日不一致')
-    out=common_json(old)
+    out=common_dirt_only(old)
+    out['excluded_non_dirt']=sorted(set(out.get('excluded_non_dirt',[]))|set(new.get('excluded_non_dirt',[])))
+    out['unverified_ids'].update(new.get('unverified_ids',{}))
     out['discovery']=sorted(set(old.get('discovery',[]))|set(new.get('discovery',[])))
     out['discovery_verified']=bool(old.get('discovery_verified') or new.get('discovery_verified'))
     if new.get('discovery_log'):
@@ -12231,7 +12253,7 @@ def common_merge(old,new):
         if 'last_error' in incoming:base['last_error']=incoming['last_error']
         if incoming.get('checked_at'):base['checked_at']=incoming['checked_at']
     out['updated_at']=datetime.datetime.now(datetime.timezone.utc).isoformat()
-    return out
+    return common_dirt_only(out)
 
 
 def common_write(day,delta):
@@ -12267,7 +12289,10 @@ def common_race_meta(race):
 
 def common_capture(day,state,with_predictions=False):
     delta=common_empty(day)
-    stamp=str((state.get('mobile_scrape_meta') or {}).get('fetched_at') or '')
+    meta=state.get('mobile_scrape_meta') or {}
+    if str(meta.get('date'))==day.isoformat():
+        delta['excluded_non_dirt']=sorted({str(d.get('レースID')) for d in state.get('mobile_diagnostics',[]) if d.get('処理結果')=='ダート以外対象外' and d.get('理由')=='芝・障害のため対象外' and re.fullmatch(r'20\d{10}',str(d.get('レースID','')))})
+    stamp=str(meta.get('fetched_at') or '')
     by_rid={}
     for e in state.get('mobile_entries') or []:
         if str(e.get('開催日'))==day.isoformat():by_rid.setdefault(str(e['レースID']),[]).append(e)
@@ -12675,11 +12700,6 @@ def render_races(day, date):
     # The original records in GitHub are not modified by this filter.
     source_races = [r for r in all_loaded_races if r.get("day_label") == day]
     mismatches = [r for r in source_races if r.get("race_date") != date]
-    # Source audit: show the actual races parsed from the chosen day's workbook.
-    with st.expander("🔎 読み込み元のレース一覧（確認用）", expanded=True):
-        st.caption("ここはGitHubの保存履歴ではなく、選択日のスプレッドシートから取得した内容です。")
-        st.dataframe(pd.DataFrame([{"開催日": str(r.get("race_date") or "不明"), "競馬場": r.get("course"), "R": r.get("race_no"), "レース名": r.get("race_name"), "ダート判定": bool(r.get("is_dirt_race")), "元シート": r.get("sheet_name")} for r in source_races]), hide_index=True, use_container_width=True)
-        st.caption("レースの芝・ダート判定は読み込み元のコース情報に従います。特定のレース番号を日付だけで除外しません。")
     unverified = [r for r in source_races if r.get("horse_numbers_unverified")]
     if unverified:
         st.warning(f"{len(unverified)}レースでExcelの馬番が空欄です。出走順の仮番号で指数を参考計算しますが、実際の馬番との一致が確認できないため、買い目と予想の確定保存は停止します。")
@@ -12800,7 +12820,7 @@ def render_races(day, date):
     # Always show source races even if the model screens them out.
     source_dirt = [r for r in source_races if r.get("is_dirt_race")]
     st.caption(f"読み込み元のダートレース：{len(source_dirt)}件（東京 {sum(r.get('course') == '東京' for r in source_dirt)}件）")
-    st.info(f"指数からの候補 {len(selected)} レース・除外 {len(excluded)} レース（購入確定ではありません）")
+    st.caption(f"指数からの候補 {len(selected)} レース（購入確定ではありません）")
     
     try:
         _, results_dict = read_all_history()
@@ -12808,9 +12828,6 @@ def render_races(day, date):
         results_dict = st.session_state.get("last_good_history", ({}, {}))[1]
         st.warning("GitHub履歴の取得に失敗しました。前回取得済みの結果があれば参考表示します（最新ではない可能性があります）: " + str(history_error))
 
-    with st.expander("除外レースと理由"):
-        for name, reason in excluded:
-            st.write(name, "：", reason)
     if not selected:
         st.warning("推奨対象レースはありません。")
         return
@@ -13685,7 +13702,7 @@ with st.expander("🏇 ウマピア｜騎手タイプの照合・再取得", exp
         st.caption('先に出走表と過去成績を取得してください。')
 
 
-with st.expander("🏇 騎手取得・分析の診断／不足分の再取得", expanded=True):
+with st.expander("🏇 騎手取得・分析の診断／不足分の再取得", expanded=False):
     saved_races=st.session_state.get('mobile_scraped_races') or []
     entries=st.session_state.get('mobile_entries') or []
     histories=st.session_state.get('mobile_histories') or []
@@ -13805,11 +13822,7 @@ if st.session_state.get("mobile_fetch_message"):
     meta = st.session_state.get("mobile_scrape_meta", {})
     st.caption(f"取得日時：{meta.get('fetched_at','不明')} JST / "
                f"当日以降の履歴除外 {meta.get('excluded_today_or_later',0)}件 / "
-               f"新馬（履歴対象外） {meta.get('debut_horses',0)}頭 / "
                f"非新馬の履歴取得失敗 {meta.get('history_errors',0)}頭")
-    if meta.get("debut_horses", 0):
-        st.info(f"新馬戦の{meta['debut_horses']}頭は過去走の取得対象から除外しました。"
-                "過去走保有率を上げるための架空データは作らず、新馬戦の指数予想は引き続き対象外です。")
     if meta.get("history_errors", 0) and not meta.get("past_runs", 0):
         st.error("過去成績が全頭取得できていません。履歴からの予想は行わず、診断ZIPをご確認ください。")
     elif meta.get("history_errors", 0):
@@ -14220,17 +14233,19 @@ def common_collect(day):
     combined=common_merge(saved,delta)
     with mobile_browser_session() as session:
         ids,log=mobile_discover_race_ids(day,session,1,12)
-        delta['discovery']=ids
         delta['discovery_log']+=log
         delta['discovery_verified']=any('公式開催日程確認済み' in s or 'JRA公式開催日程:' in s for s in log)
-        ids=sorted(set(ids)|set(combined['races'])|set(combined.get('discovery',[])))
-        if not ids:raise RuntimeError('開催レース一覧を取得できません')
-        progress=st.progress(0.0,text='全レース結果を取得中')
+        all_ids=set(ids)|set(combined['races'])|set(combined.get('unverified_ids',{}))
+        if not all_ids and not combined.get('excluded_non_dirt'):raise RuntimeError('開催レース一覧を取得できません')
+        # 過去に芝・障害と確認済みのIDには出走表・結果とも再アクセスしない。
+        ids=sorted(all_ids-set(combined.get('excluded_non_dirt',[])))
+        delta['unverified_ids'].update({rid:'コース未確認・未処理' for rid in ids if rid not in combined['races']})
+        progress=st.progress(0.0,text='ダート対象レースを確認・結果取得中')
         try:
             for i,rid in enumerate(ids,1):
                 existing=combined['races'].get(rid,{})
                 row=delta['races'].setdefault(rid,{})
-                progress.progress(i/len(ids),text=f'開催全レース {i}/{len(ids)}：{rid}')
+                progress.progress(i/len(ids),text=f'ダート判定・結果取得 {i}/{len(ids)}：{rid}')
                 if existing.get('surface') in ('芝','障害'):continue
                 already_complete=(existing.get('result',{}).get('status')=='確定' and bool(existing['result'].get('going')) and bool(existing.get('entries')) and not (existing.get('race') or {}).get('horse_numbers_unverified'))
                 race=existing.get('race') or {}
@@ -14242,8 +14257,12 @@ def common_collect(day):
                         mobile_validate_race_page(soup,rid,day)
                         surface,_,_=mobile_race_surface(soup)
                         if surface=='不明':raise ValueError('コース未確認')
+                        if surface!='ダート':
+                            delta['excluded_non_dirt'].append(rid)
+                            delta['races'].pop(rid,None)
+                            delta['unverified_ids'].pop(rid,None)
+                            continue
                         row['surface']=surface
-                        if surface!='ダート':row['last_error']='';continue
                         parsed,entrants,msg=mobile_parse_shutuba(soup,rid,day)
                         race=common_race_meta(parsed)
                         row.update(race=race,entries=entrants,entry_stamp=row['checked_at'])
@@ -14314,9 +14333,12 @@ def common_sqlite(records,archive_states=None):
             CREATE INDEX history_horse ON history(horse_id,run_day);
             CREATE INDEX races_day ON races(day); CREATE INDEX runners_horse ON runners(horse_id);''')
             for dayrec in records:
+                dayrec=common_dirt_only(dayrec)
                 day=dayrec['date'];db.execute('INSERT INTO days VALUES(?,?,?,?)',(day,int(dayrec.get('discovery_verified',False)),dump(dayrec.get('discovery',[])),dayrec.get('updated_at')))
                 state,error=(archive_states or {}).get(day,(None,'過去走原本未読込'))
-                histories=state.get('mobile_histories',[]) if state else []
+                # 当日ダート出走馬に限定。対象馬の過去の芝履歴は転向評価用に保持。
+                dirt_horses={str(e.get('馬ID')) for row in dayrec['races'].values() for e in row.get('entries',[]) if e.get('馬ID')}
+                histories=[h for h in (state.get('mobile_histories',[]) if state else []) if str(h.get('馬ID') or '') in dirt_horses]
                 counters={};rejected=0
                 for h in histories:
                     hid=str(h.get('馬ID') or '');run_day=str(h.get('日付') or '')
@@ -14358,10 +14380,10 @@ def common_all_days():
 
 def common_daily_ui(day):
     st.subheader('🗃 全ダートレース共通研究DB')
-    st.caption('推奨・対象外・新馬戦を問わず開催日単位で保存。確定予想・購入成績は変更しません。スマホとPCは同じGitHub保存先を利用します。')
+    st.caption('ダート限定：推奨対象外・新馬戦も開催日単位で保存。芝・障害の当日レースは収集・保存対象外。ダート出走馬の過去の芝履歴は保持します。')
     st.caption(f'選択日：{day.isoformat()} ｜ {COMMON_DAILY_BUILD}')
     c1,c2=st.columns(2)
-    if c1.button('📥 全レース結果を一括取得・保存',key='common_fetch',use_container_width=True):
+    if c1.button('📥 全ダートレース結果を一括取得・保存',key='common_fetch',use_container_width=True):
         try:common_collect(day);st.success('共通DBに保存・読み戻し確認しました。未取得・要確認は下表で確認してください。')
         except Exception as exc:st.error('取得・保存未完了：'+str(exc)[:400])
     if c2.button('🔄 共通DBを読み込む',key='common_read',use_container_width=True):
@@ -14378,12 +14400,17 @@ def common_daily_ui(day):
             except Exception as exc:st.error(str(exc)[:300])
     rec=st.session_state.get('_common_daily',{}).get(day.isoformat())
     if rec:
+        rec=common_dirt_only(rec)
         rows=[]
-        for rid in sorted(set(rec.get('discovery',[]))|set(rec['races'])):
+        for rid in sorted(rec['races']):
             r=rec['races'].get(rid,{});res=r.get('result') or {};race=r.get('race') or {}
             rows.append({'レースID':rid,'レース':race.get('race_name',''),'コース':r.get('surface','未確認'),'頭数':len(r.get('entries',[])),'事前指数':bool(r.get('prediction') or r.get('official_prediction')),'結果':res.get('status') or ('対象外' if r.get('surface') in ('芝','障害') else '未取得'),'実馬場':res.get('going'),'3連複払戻':res.get('trio_payout_100yen') if res.get('status')=='確定' else None,'確認事項':r.get('last_error') or ('結果競合あり' if r.get('result_conflict') else '')})
         df=pd.DataFrame(rows)
-        st.write(f'一覧 {len(rows)}件／ダート {sum(r["コース"]=="ダート" for r in rows)}件／確定 {sum(r["結果"]=="確定" for r in rows)}件')
+        st.write(f'ダート {len(rows)}件／確定 {sum(r["結果"]=="確定" for r in rows)}件')
+        if rec.get('unverified_ids'):
+            st.warning(f'コース未確認・未処理 {len(rec["unverified_ids"])}件。再取得で確認します。')
+            with st.expander('コース未確認の取得診断'):
+                st.write(rec['unverified_ids'])
         if not rec.get('discovery_verified'):st.warning('公式開催日程との全レース照合が未完了です。')
         st.dataframe(df,hide_index=True,use_container_width=True)
         if st.button('選択日のSQLiteを生成（過去走原本も含む）',key='common_day_generate'):
@@ -14410,10 +14437,6 @@ def common_daily_ui(day):
     st.caption('過去走原本は既存の日付別mobile_dataからSQLiteへ収録します。原本未取得日はhistory_sourcesに記録します。市場データはmobile_dataに保持。既存研究DBへの直接上書きはしません。')
 
 
-if st.session_state.get("_common_capture_notice"):
-    st.caption(st.session_state["_common_capture_notice"])
-common_daily_ui(mobile_selected_date)
-
 going_restore_overrides(all_loaded_races)
 going_refresh_ui(all_loaded_races)
 
@@ -14435,6 +14458,10 @@ if special_date is not None:
 t3, t4 = tabs[next_tab_index:next_tab_index+2]
 
 with t3:
+    if st.session_state.get("_common_capture_notice"):
+        st.caption(st.session_state["_common_capture_notice"])
+    common_daily_ui(mobile_selected_date)
+    st.divider()
     st.subheader("確定結果の登録・訂正")
     if saved_notice := st.session_state.pop("result_saved_notice", None):
         st.success(saved_notice)
@@ -14463,12 +14490,6 @@ with t3:
                 except (ValueError, TypeError):
                     return False
             ids = sorted((k for k, rec in predictions.items() if valid_result_race(rec)), reverse=True)
-            if len(ids) < len(predictions):
-                rejected = [rec for rec in predictions.values() if not valid_result_race(rec)]
-                st.warning(f"開催日・ダート対象の照合に合わない履歴 {len(rejected)} 件を結果入力候補から除外しました。GitHubの履歴は削除していません。")
-                with st.expander("結果登録から除外した履歴と理由"):
-                    for rec in rejected:
-                        st.write(f"{rec.get('race_date')} {rec.get('race_name')}: 同日の元シートに一致するダートレースがない、または解析できていません")
             if not ids:
                 st.info("照合済みの結果入力対象がありません。読み込み元シートを確認してください。")
                 st.stop()
