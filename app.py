@@ -11957,7 +11957,7 @@ def _github_archive_history():
         raise RuntimeError("GitHub履歴の一括取得に失敗: " + type(e).__name__) from e
     if len(archive_bytes) > 35 * 1024 * 1024:
         raise RuntimeError("履歴アーカイブが35MBを超えました。取得を停止しました")
-    predictions, results = {}, {}
+    predictions, results, common_results = {}, {}, {}
     try:
         with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
             entries = archive.infolist()
@@ -11968,6 +11968,17 @@ def _github_archive_history():
                     continue
                 parts = item.filename.split("/")
                 # GitHub zipball has one generated top-level directory.
+                if len(parts)==4 and parts[1]=='research_daily' and item.file_size<=900_000:
+                    dayrec=json.loads(archive.read(item).decode('utf-8'))
+                    day=dayrec.get('date','')
+                    if dayrec.get('schema')==1 and re.fullmatch(r'20\d{2}-\d{2}-\d{2}',day) and parts[2]==day[:4] and parts[-1]==day+'.json':
+                        for row in dayrec.get('races',{}).values():
+                            res=row.get('result') or {};race=row.get('race') or {}
+                            if row.get('surface')!='ダート' or res.get('status')!='確定':continue
+                            if str(race.get('race_date'))!=day or not race.get('course') or not race.get('race_no'):continue
+                            k=race_key(datetime.date.fromisoformat(day),race)
+                            common_results[k]={'race_id':k,'race_date':day,'top3':res['top3'],'trio_payout_100yen':res['trio_payout_100yen'],'result_source':{'source':'共通研究DB','source_url':res.get('source_url'),'fetched_at_utc':res.get('fetched_at_utc')}}
+                    continue
                 if len(parts) != 4 or parts[1] not in ("predictions", "results"):
                     continue
                 if not re.fullmatch(r"\d{4}", parts[2]):
@@ -11981,6 +11992,7 @@ def _github_archive_history():
                 target[record["race_id"]] = record
     except (zipfile.BadZipFile, UnicodeError, ValueError) as e:
         raise RuntimeError("GitHub履歴アーカイブの解析に失敗: " + type(e).__name__) from e
+    for k,v in common_results.items():results.setdefault(k,v)
     return predictions, results
 
 
@@ -12140,6 +12152,158 @@ def mobile_read_github(target_date=None):
         path = f"mobile_data/{date:%Y-%m-%d}.json"
     record, _ = get_record(path)
     return _mobile_state_unpack(record) if record is not None else None
+
+
+# ============================================================
+# 全ダートレース共通研究DB（正式な購入記録から独立）
+# GitHub日付別レコードが共有原本。SQLiteは収集済み全日を統合した持出用。
+# ============================================================
+COMMON_DAILY_SCHEMA = 1
+COMMON_DAILY_ROOT = 'research_daily'
+COMMON_DAILY_BUILD = '20261129-all-dirt-results-v1'
+
+
+def common_json(value):
+    def default(v):
+        if isinstance(v,(datetime.date,datetime.datetime)):
+            return v.isoformat()
+        if isinstance(v,np.generic):
+            return v.item()
+        raise TypeError(type(v).__name__)
+    return json.loads(json.dumps(value,ensure_ascii=False,allow_nan=False,default=default))
+
+
+def common_path(day):
+    return f'{COMMON_DAILY_ROOT}/{day.year}/{day.isoformat()}.json'
+
+
+def common_empty(day):
+    return {'schema':COMMON_DAILY_SCHEMA,'date':day.isoformat(),'races':{},'discovery':[], 'discovery_log':[], 'discovery_verified':False}
+
+
+def common_read(day):
+    rec,sha=get_record(common_path(day))
+    if rec is None:
+        return common_empty(day),sha
+    if rec.get('schema')!=COMMON_DAILY_SCHEMA or rec.get('date')!=day.isoformat() or not isinstance(rec.get('races'),dict):
+        raise ValueError('共通研究DBの形式・日付不一致')
+    return rec,sha
+
+
+def common_merge(old,new):
+    if old['date']!=new['date']:
+        raise ValueError('開催日不一致')
+    out=common_json(old)
+    out['discovery']=sorted(set(old.get('discovery',[]))|set(new.get('discovery',[])))
+    out['discovery_verified']=bool(old.get('discovery_verified') or new.get('discovery_verified'))
+    if new.get('discovery_log'):
+        out['discovery_log']=new['discovery_log']
+    for rid, incoming in new['races'].items():
+        if not re.fullmatch(r'20\d{10}',rid):
+            raise ValueError('不正なレースID')
+        base=out['races'].setdefault(rid,{})
+        if base.get('surface')=='ダート' and incoming.get('surface') not in (None,'ダート'):
+            base['last_error']='コース判定の競合。既存ダートデータを保持';continue
+        accept_entries=bool(incoming.get('entries')) and (not base.get('entries') or (len(incoming['entries'])>=len(base['entries']) and str(incoming.get('entry_stamp',''))>=str(base.get('entry_stamp',''))))
+        for k in ('surface','race','entries','entry_stamp','archive_path','history_count','history_stamp'):
+            if k in incoming and incoming[k] is not None:
+                if k=='race' and base.get('race') and not incoming[k]:continue
+                if k in ('entries','entry_stamp') and not accept_entries:continue
+                if k=='race' and base.get('race') and incoming[k].get('horse_numbers_unverified') and not base['race'].get('horse_numbers_unverified'):continue
+                if k in ('history_count','history_stamp','archive_path') and str(incoming.get('history_stamp',''))<str(base.get('history_stamp','')):continue
+                base[k]=incoming[k]
+        # First genuine pre-start snapshot is immutable; retrospective values never become predictions.
+        if incoming.get('prediction') and not base.get('prediction'):
+            base['prediction']=incoming['prediction']
+        if incoming.get('official_prediction') and not base.get('official_prediction'):
+            base['official_prediction']=incoming['official_prediction']
+        if incoming.get('prediction_error') and not base.get('prediction'):
+            base['prediction_error']=incoming['prediction_error']
+        if incoming.get('result'):
+            previous=base.get('result') or {}
+            current=incoming['result']
+            if previous.get('status')=='確定' and current.get('status')!='確定':
+                pass
+            elif previous.get('status')=='確定' and current.get('status')=='確定' and (previous.get('top3'),previous.get('trio_payout_100yen'))!=(current.get('top3'),current.get('trio_payout_100yen')):
+                base['result_conflict']=current
+            else:
+                base['result']=current
+        if 'last_error' in incoming:base['last_error']=incoming['last_error']
+        if incoming.get('checked_at'):base['checked_at']=incoming['checked_at']
+    out['updated_at']=datetime.datetime.now(datetime.timezone.utc).isoformat()
+    return out
+
+
+def common_write(day,delta):
+    # Re-read and merge against the same SHA used by PUT, avoiding lost updates across phones/PCs.
+    for attempt in range(3):
+        old,sha=common_read(day)
+        rec=common_merge(old,common_json(delta))
+        raw=json.dumps(rec,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode('utf-8')
+        if len(raw)>900_000:raise ValueError('日別DBが900KBを超えました。保存を停止しました。')
+        payload={'message':'JRA common research '+day.isoformat(),'content':base64.b64encode(raw).decode('ascii')}
+        if sha:payload['sha']=sha
+        try:
+            github_request('PUT',common_path(day),payload)
+        except RuntimeError as exc:
+            if any('HTTP '+str(n) in str(exc) for n in (409,422)) and attempt<2:continue
+            raise
+        saved,_=common_read(day)
+        # Never report success on an incomplete/stale readback. A concurrent merge can be retried safely.
+        if saved!=rec:raise RuntimeError('共通DBの読み戻し内容が一致しません。同時更新の可能性があります。再送してください。')
+        st.session_state.setdefault('_common_daily',{})[day.isoformat()]=saved
+        st.session_state.pop('_common_day_export',None)
+        st.session_state.pop('_common_export',None)
+        read_all_history.clear()
+        st.session_state.pop('last_good_history',None)
+        return saved
+    raise RuntimeError('共通DB同時更新。再試行してください。')
+
+
+def common_race_meta(race):
+    keys=('course','race_no','race_title','race_name','race_date','heading_raw','race_info','target_distance','target_going','going_source','going_checked_at','going_observed_at','going_source_url','horse_numbers_unverified','day_label','netkeiba_race_id')
+    return common_json({k:race.get(k) for k in keys})
+
+
+def common_capture(day,state,with_predictions=False):
+    delta=common_empty(day)
+    stamp=str((state.get('mobile_scrape_meta') or {}).get('fetched_at') or '')
+    by_rid={}
+    for e in state.get('mobile_entries') or []:
+        if str(e.get('開催日'))==day.isoformat():by_rid.setdefault(str(e['レースID']),[]).append(e)
+    counts={}
+    for h in state.get('mobile_histories') or []:
+        if re.fullmatch(r'20\d{2}-\d{2}-\d{2}',str(h.get('日付',''))) and str(h['日付'])<day.isoformat():
+            hid=str(h.get('馬ID') or '')
+            counts[hid]=counts.get(hid,0)+1
+    for race in state.get('mobile_scraped_races') or []:
+        if str(race.get('race_date'))!=day.isoformat() or not race.get('is_dirt_race') or race.get('surface_conflict'):continue
+        rid=trio_race_id(race)
+        if not rid:continue
+        entrants=by_rid.get(rid,[])
+        row={'surface':'ダート','race':common_race_meta(race),'entries':entrants,'entry_stamp':stamp,'archive_path':f'mobile_data/{day.isoformat()}.json','history_stamp':stamp,'history_count':sum(counts.get(str(e.get('馬ID')),0) for e in entrants)}
+        delta['races'][rid]=row
+        if not with_predictions or race.get('horse_numbers_unverified') or not entrants:continue
+        # Recalculate only in the actual pre-start session, never on restoration of a historical file.
+        if trio_snapshot_kind(race,datetime.datetime.now(TRIO_JST))!='発走前取得':continue
+        try:
+            frames=model_frames(race)
+            ev={}
+            for label,frame in frames.items():
+                if frame.empty:raise ValueError('指数算出対象なし')
+                fn=screen_scored_race_old if label=='旧AI' else screen_scored_race_new
+                metrics,reason,_=fn(race,frame)
+                ev[label]={'df':frame,'metrics':metrics,'reason':reason}
+            if trio_snapshot_kind(race,datetime.datetime.now(TRIO_JST))=='発走前取得':
+                snap=dual_snapshot(day,race,ev,settings)
+                # Do not mark an invalid top4 as usable. Keep scores and missing evidence for research.
+                snap['classification']='発走前研究記録（購入確定とは別）'
+                recorded=datetime.datetime.fromisoformat(snap['saved_at_utc'])
+                if recorded.tzinfo is not None and trio_snapshot_kind(race,recorded)=='発走前取得':
+                    row['prediction']=common_json(snap)
+        except Exception as exc:
+            row['prediction_error']=str(exc)[:250]
+    return delta
 
 
 def mobile_rehydrate_jockey_from_saved(races, entries, histories):
@@ -13456,6 +13620,14 @@ if st.button("📲 出走表＋過去成績＋ウマピア騎手を一括取得"
                 "⚠️ GitHubへの全データ保存に失敗。現セッションでは保持しますが、"
                 "ブラウザを閉じると復元できない可能性があります: " + str(save_exc)
             )
+        try:
+            delta = common_capture(mobile_selected_date,mobile_state_from_session(),True)
+            st.session_state.setdefault('_common_pending',{})[mobile_selected_date.isoformat()]=delta
+            common_write(mobile_selected_date,delta)
+            st.session_state['_common_pending'].pop(mobile_selected_date.isoformat(),None)
+            st.session_state['_common_capture_notice']='全ダート出走表・発走前研究指数を共通DBへ保存しました。'
+        except Exception as exc:
+            st.session_state['_common_capture_notice']='共通DB保存未完了：'+str(exc)[:250]
         st.session_state["mobile_fetch_message"] = (
             f"出走表取得：ダート{len(races)}レース・{len(entries)}頭・"
             f"発走前履歴{len(histories)}件・単勝{meta['win_horses']}頭・3連複{meta['trio_combinations']}組。"
@@ -13956,6 +14128,291 @@ def result_can_fetch(key, prediction, races, now=None):
     # 当日の旧履歴で時刻不明でも、確定着順と払戻が揃うまで結果は入力しない。
     return True
 
+
+
+def common_result_rows(soup):
+    table=soup.select_one('table#All_Result_Table')
+    if table is None:raise ValueError('確定着順表未掲載')
+    header=None; rows=[]; seen=set()
+    for tr in table.find_all('tr'):
+        cells=tr.find_all(['td','th'],recursive=False)
+        vals=[clean_text(c.get_text(' ',strip=True)) for c in cells]
+        norm=[re.sub(r'\s+','',s) for s in vals]
+        if '着順' in norm and '馬番' in norm:
+            header=norm;continue
+        if header is None or not cells or len(cells)!=len(header):continue
+        number=norm[header.index('馬番')]
+        if not re.fullmatch(r'(?:[1-9]|1[0-8])',number):continue
+        no=int(number)
+        if no in seen:raise ValueError('結果馬番重複')
+        seen.add(no)
+        rank=norm[header.index('着順')]
+        if not re.fullmatch(r'\d{1,2}(?:着)?(?:\(?同着\)?)?|取消|除外|中止|失格|降着|取|除|中|失|降',rank):
+            raise ValueError('確定着順の表記未確認: '+rank)
+        link=tr.select_one('a[href*="/horse/"]')
+        hm=re.search(r'/horse/(\d{8,12})',link.get('href','')) if link else None
+        name=clean_text(link.get_text(' ',strip=True)) if link else ''
+        if not name and '馬名' in header:name=vals[header.index('馬名')]
+        rows.append({'horse_no':no,'finish':rank,'horse_id':hm.group(1) if hm else None,'horse_name':name,'columns':header,'values':vals})
+    if not rows:raise ValueError('全馬結果の解析不可')
+    return rows
+
+
+def common_payout_rows(soup):
+    tables=soup.select('table.Payback_Table, table.Result_Payback, table[summary="払い戻し"], table[summary="払戻金"]')
+    if not tables:tables=soup.find_all('table')
+    allowed={'単勝','複勝','枠連','馬連','ワイド','馬単','3連複','三連複','3連単','三連単','返還','返還馬番'}
+    result=[]
+    for table in tables:
+        for tr in table.find_all('tr'):
+            if tr.find_parent('table') is not table:continue
+            cells=tr.find_all(['td','th'],recursive=False)
+            if not cells:continue
+            vals=[clean_text(c.get_text(' ',strip=True)) for c in cells]
+            kind=re.sub(r'\s+','',vals[0])
+            if kind in allowed:result.append({'kind':kind,'cells':vals})
+    return result
+
+
+def common_result_get(day,rid,race):
+    from bs4 import BeautifulSoup
+    venue=next((v for v,c in TRIO_VENUE_CODES.items() if c==rid[4:6]),None)
+    if not venue:raise ValueError('競馬場ID不明')
+    no=int(rid[-2:]);url=f'https://race.netkeiba.com/race/result.html?race_id={rid}'
+    with mobile_browser_session() as session:
+        response=session.get(url,timeout=(4,10),allow_redirects=True)
+        response.raise_for_status()
+        resolved=urllib.parse.urlsplit(response.url)
+        if resolved.scheme!='https' or resolved.hostname!='race.netkeiba.com' or resolved.path!='/race/result.html' or urllib.parse.parse_qs(resolved.query).get('race_id')!=[rid]:
+            raise ValueError('別の結果ページに転送')
+        soup=BeautifulSoup(response.content,'html.parser')
+    result_select_check(soup,rid,day,venue,no)
+    _,distance,metadata=mobile_race_surface(soup)
+    expected=race.get('target_distance')
+    if expected and distance!=int(expected):raise ValueError('結果距離不一致')
+    rows=common_result_rows(soup);payouts=common_payout_rows(soup)
+    going=going_netkeiba_card(soup)
+    if not going:
+        text=unicodedata.normalize('NFKC',mobile_visible_text(soup.select_one('.RaceData01')))
+        candidates={going_normalize(x) for x in re.findall(r'/\s*(不良|稍重|良|重|稍|不)(?=\s*(?:/|$))',text)}
+        if len(candidates)==1:going=candidates.pop()
+    rec={'status':'要確認','source_url':url,'fetched_at_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'distance':distance,'going':going,'metadata':metadata,'runners':rows,'payout_rows':payouts}
+    try:
+        top3,pay=result_parse_public(soup)
+        rec.update(status='確定',top3=top3,trio_payout_100yen=pay)
+    except Exception as exc:
+        rec['reason']=str(exc)[:300]
+    return rec
+
+
+def common_collect(day):
+    if day>datetime.datetime.now(TRIO_JST).date():raise ValueError('未来開催の結果は取得できません')
+    saved,_=common_read(day)
+    state=None; restore_error=''
+    try:state=mobile_read_github(day)
+    except Exception as exc:restore_error=str(exc)[:200]
+    live=mobile_state_from_session()
+    if not state and str((live.get('mobile_scrape_meta') or {}).get('date'))==day.isoformat():state=live
+    delta=common_capture(day,state,False) if state else common_empty(day)
+    if restore_error:delta['discovery_log']=['直接取得データ復元: '+restore_error]
+    pending=st.session_state.get('_common_pending',{}).get(day.isoformat())
+    if pending:delta=common_merge(pending,delta)
+    combined=common_merge(saved,delta)
+    with mobile_browser_session() as session:
+        ids,log=mobile_discover_race_ids(day,session,1,12)
+        delta['discovery']=ids
+        delta['discovery_log']+=log
+        delta['discovery_verified']=any('公式開催日程確認済み' in s or 'JRA公式開催日程:' in s for s in log)
+        ids=sorted(set(ids)|set(combined['races'])|set(combined.get('discovery',[])))
+        if not ids:raise RuntimeError('開催レース一覧を取得できません')
+        progress=st.progress(0.0,text='全レース結果を取得中')
+        try:
+            for i,rid in enumerate(ids,1):
+                existing=combined['races'].get(rid,{})
+                row=delta['races'].setdefault(rid,{})
+                progress.progress(i/len(ids),text=f'開催全レース {i}/{len(ids)}：{rid}')
+                if existing.get('surface') in ('芝','障害'):continue
+                already_complete=(existing.get('result',{}).get('status')=='確定' and bool(existing['result'].get('going')) and bool(existing.get('entries')) and not (existing.get('race') or {}).get('horse_numbers_unverified'))
+                race=existing.get('race') or {}
+                entrants=existing.get('entries') or []
+                row['checked_at']=datetime.datetime.now(datetime.timezone.utc).isoformat()
+                try:
+                    if existing.get('surface')!='ダート' or not entrants or race.get('horse_numbers_unverified'):
+                        soup=mobile_get_soup(f'https://race.netkeiba.com/race/shutuba.html?race_id={rid}',session=session,tries=2)
+                        mobile_validate_race_page(soup,rid,day)
+                        surface,_,_=mobile_race_surface(soup)
+                        if surface=='不明':raise ValueError('コース未確認')
+                        row['surface']=surface
+                        if surface!='ダート':row['last_error']='';continue
+                        parsed,entrants,msg=mobile_parse_shutuba(soup,rid,day)
+                        race=common_race_meta(parsed)
+                        row.update(race=race,entries=entrants,entry_stamp=row['checked_at'])
+                        if parsed.get('horse_numbers_unverified'):row['last_error']='出走表要確認: '+msg
+                    race_for_time={**race,'race_date':day}
+                    # Import an existing official pre-start snapshot, without recomputing it after the race.
+                    if not existing.get('official_prediction') and race.get('course') and race.get('race_no'):
+                        try:
+                            key=race_key(day,race)
+                            oldpred,_=get_record(f'predictions/{day.year}/{key}.json')
+                            if oldpred and oldpred.get('race_id')==key and oldpred.get('race_date')==day.isoformat() and str(oldpred.get('netkeiba_race_id') or rid)==rid:
+                                when=datetime.datetime.fromisoformat(str(oldpred['saved_at_utc']).replace('Z','+00:00'))
+                                if when.tzinfo is not None and trio_snapshot_kind(race_for_time,when)=='発走前取得':row['official_prediction']=oldpred
+                        except Exception as exc:
+                            row['prediction_error']='既存確定予想の復元: '+str(exc)[:150]
+                    if already_complete:continue
+                    if trio_snapshot_kind(race_for_time,datetime.datetime.now(TRIO_JST))=='発走前取得':
+                        row['last_error']='発走前';continue
+                    rec=common_result_get(day,rid,race)
+                    # Compare entire result field to the card. Preserve raw rows on mismatch, never classify as complete.
+                    card={int(e['馬番']) for e in entrants if e.get('馬番')}
+                    finish={r['horse_no'] for r in rec['runners']}
+                    if not card or card!=finish or race.get('horse_numbers_unverified'):
+                        rec.update(status='要確認',reason='出走表と全馬結果の馬番集合不一致、または出走表未検証')
+                    entry_ids={int(e['馬番']):str(e.get('馬ID') or '') for e in entrants if e.get('馬番')}
+                    if any(r.get('horse_id') and entry_ids.get(r['horse_no']) and str(r['horse_id'])!=entry_ids[r['horse_no']] for r in rec['runners']):
+                        rec.update(status='要確認',reason='出走表と結果の馬ID不一致')
+                    row['result']=rec
+                    row['last_error']=rec.get('reason','') or ('' if rec.get('going') else '確定馬場未確認')
+                except Exception as exc:
+                    row['last_error']=str(exc)[:300]
+                    # Do not continue hammering a rate-limited site.
+                    if any(x in str(exc) for x in ('HTTP 429','429 Client Error','403 Client Error','HTTP 403')):break
+                finally:time.sleep(.5)
+        finally:progress.empty()
+    # Preserve partial data in the session even if remote write fails; explicit retry merges it.
+    st.session_state.setdefault('_common_pending',{})[day.isoformat()]=delta
+    rec=common_write(day,delta)
+    st.session_state['_common_pending'].pop(day.isoformat(),None)
+    return rec
+
+
+def common_archive_states(records):
+    out={}
+    for rec in records:
+        day=rec['date'];state=None;error=''
+        try:
+            state=mobile_read_github(datetime.date.fromisoformat(day))
+            if state is None:error='日付別過去走原本なし'
+        except Exception as exc:error=str(exc)[:250]
+        out[day]=(state,error)
+    return out
+
+
+def common_sqlite(records,archive_states=None):
+    import sqlite3,tempfile,os
+    def dump(v):return json.dumps(v,ensure_ascii=False,allow_nan=False,separators=(',',':'))
+    with tempfile.TemporaryDirectory() as td:
+        path=os.path.join(td,'research.sqlite')
+        with sqlite3.connect(path) as db:
+            db.executescript('''CREATE TABLE days(day TEXT PRIMARY KEY,discovery_verified INTEGER,discovery_json TEXT,updated_at TEXT);
+            CREATE TABLE races(race_id TEXT PRIMARY KEY,day TEXT NOT NULL,course TEXT,race_no INTEGER,distance INTEGER,going TEXT,surface TEXT,status TEXT,top3_json TEXT,trio_payout_100yen INTEGER,history_count INTEGER,archive_path TEXT,detail_json TEXT NOT NULL);
+            CREATE TABLE runners(race_id TEXT,horse_no INTEGER,horse_id TEXT,horse_name TEXT,finish TEXT,entry_json TEXT,result_json TEXT,PRIMARY KEY(race_id,horse_no));
+            CREATE TABLE payouts(race_id TEXT,row_no INTEGER,kind TEXT,detail_json TEXT,PRIMARY KEY(race_id,row_no));
+            CREATE TABLE predictions(race_id TEXT,kind TEXT,recorded_at TEXT,detail_json TEXT,PRIMARY KEY(race_id,kind));
+            CREATE TABLE history_sources(day TEXT PRIMARY KEY,status TEXT,history_rows INTEGER,detail TEXT);
+            CREATE TABLE history(snapshot_day TEXT,horse_id TEXT,ordinal INTEGER,past_race_id TEXT,run_day TEXT,detail_json TEXT,PRIMARY KEY(snapshot_day,horse_id,ordinal));
+            CREATE INDEX history_horse ON history(horse_id,run_day);
+            CREATE INDEX races_day ON races(day); CREATE INDEX runners_horse ON runners(horse_id);''')
+            for dayrec in records:
+                day=dayrec['date'];db.execute('INSERT INTO days VALUES(?,?,?,?)',(day,int(dayrec.get('discovery_verified',False)),dump(dayrec.get('discovery',[])),dayrec.get('updated_at')))
+                state,error=(archive_states or {}).get(day,(None,'過去走原本未読込'))
+                histories=state.get('mobile_histories',[]) if state else []
+                counters={};rejected=0
+                for h in histories:
+                    hid=str(h.get('馬ID') or '');run_day=str(h.get('日付') or '')
+                    if not hid or not re.fullmatch(r'20\d{2}-\d{2}-\d{2}',run_day) or run_day>=day:
+                        rejected+=1;continue
+                    ordinal=counters.get(hid,0)+1;counters[hid]=ordinal
+                    db.execute('INSERT INTO history VALUES(?,?,?,?,?,?)',(day,hid,ordinal,h.get('過去レースID'),run_day,dump(common_json(h))))
+                db.execute('INSERT INTO history_sources VALUES(?,?,?,?)',(day,'取得済' if state is not None else '未取得',sum(counters.values()),error or ('日付・馬ID不正除外 '+str(rejected)+'件' if rejected else '')))
+                for rid in sorted(set(dayrec.get('discovery',[]))|set(dayrec['races'])):
+                    row=dayrec['races'].get(rid,{})
+                    race=row.get('race') or {};res=row.get('result') or {}
+                    db.execute('INSERT INTO races VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(rid,day,race.get('course'),race.get('race_no'),res.get('distance') or race.get('target_distance'),res.get('going'),row.get('surface'),res.get('status') or ('対象外' if row.get('surface') in ('芝','障害') else '未取得'),dump(res.get('top3')),res.get('trio_payout_100yen') if res.get('status')=='確定' else None,row.get('history_count'),row.get('archive_path'),dump(row)))
+                    entries={int(e['馬番']):e for e in row.get('entries',[]) if e.get('馬番')}
+                    finishes={int(r['horse_no']):r for r in res.get('runners',[])}
+                    for no in sorted(set(entries)|set(finishes)):
+                        e=entries.get(no,{});r=finishes.get(no,{})
+                        db.execute('INSERT INTO runners VALUES(?,?,?,?,?,?,?)',(rid,no,r.get('horse_id') or e.get('馬ID'),r.get('horse_name') or e.get('馬名'),r.get('finish'),dump(e),dump(r)))
+                    for i,p in enumerate(res.get('payout_rows',[])):
+                        db.execute('INSERT INTO payouts VALUES(?,?,?,?)',(rid,i,p.get('kind'),dump(p)))
+                    for kind in ('prediction','official_prediction'):
+                        if row.get(kind):
+                            p=row[kind];db.execute('INSERT INTO predictions VALUES(?,?,?,?)',(rid,kind,p.get('saved_at_utc'),dump(p)))
+            if db.execute('PRAGMA quick_check').fetchone()[0]!='ok':raise RuntimeError('SQLite整合性異常')
+        with open(path,'rb') as f:return f.read()
+
+
+def common_all_days():
+    records=[]
+    for folder in github_list_directories(COMMON_DAILY_ROOT):
+        if not re.fullmatch(COMMON_DAILY_ROOT+r'/\d{4}',folder):continue
+        items=github_request('GET',folder)
+        if not isinstance(items,list) or len(items)>=1000:raise RuntimeError('日別一覧が不完全')
+        for item in items:
+            if item.get('type')!='file':continue
+            m=re.fullmatch(r'(\d{4}-\d{2}-\d{2})\.json',item.get('name',''))
+            if m:records.append(common_read(datetime.date.fromisoformat(m.group(1)))[0])
+    return records
+
+
+def common_daily_ui(day):
+    st.subheader('🗃 全ダートレース共通研究DB')
+    st.caption('推奨・対象外・新馬戦を問わず開催日単位で保存。確定予想・購入成績は変更しません。スマホとPCは同じGitHub保存先を利用します。')
+    st.caption(f'選択日：{day.isoformat()} ｜ {COMMON_DAILY_BUILD}')
+    c1,c2=st.columns(2)
+    if c1.button('📥 全レース結果を一括取得・保存',key='common_fetch',use_container_width=True):
+        try:common_collect(day);st.success('共通DBに保存・読み戻し確認しました。未取得・要確認は下表で確認してください。')
+        except Exception as exc:st.error('取得・保存未完了：'+str(exc)[:400])
+    if c2.button('🔄 共通DBを読み込む',key='common_read',use_container_width=True):
+        try:
+            st.session_state.setdefault('_common_daily',{})[day.isoformat()]=common_read(day)[0]
+            st.session_state.pop('_common_day_export',None)
+            st.session_state.pop('_common_export',None)
+        except Exception as exc:st.error(str(exc)[:300])
+    pending=st.session_state.get('_common_pending',{}).get(day.isoformat())
+    if pending:
+        st.warning('GitHub未保存の取得データがあります。')
+        if st.button('未保存データを再送',key='common_retry'):
+            try:common_write(day,pending);st.session_state['_common_pending'].pop(day.isoformat(),None);st.success('再送完了')
+            except Exception as exc:st.error(str(exc)[:300])
+    rec=st.session_state.get('_common_daily',{}).get(day.isoformat())
+    if rec:
+        rows=[]
+        for rid in sorted(set(rec.get('discovery',[]))|set(rec['races'])):
+            r=rec['races'].get(rid,{});res=r.get('result') or {};race=r.get('race') or {}
+            rows.append({'レースID':rid,'レース':race.get('race_name',''),'コース':r.get('surface','未確認'),'頭数':len(r.get('entries',[])),'事前指数':bool(r.get('prediction') or r.get('official_prediction')),'結果':res.get('status') or ('対象外' if r.get('surface') in ('芝','障害') else '未取得'),'実馬場':res.get('going'),'3連複払戻':res.get('trio_payout_100yen') if res.get('status')=='確定' else None,'確認事項':r.get('last_error') or ('結果競合あり' if r.get('result_conflict') else '')})
+        df=pd.DataFrame(rows)
+        st.write(f'一覧 {len(rows)}件／ダート {sum(r["コース"]=="ダート" for r in rows)}件／確定 {sum(r["結果"]=="確定" for r in rows)}件')
+        if not rec.get('discovery_verified'):st.warning('公式開催日程との全レース照合が未完了です。')
+        st.dataframe(df,hide_index=True,use_container_width=True)
+        if st.button('選択日のSQLiteを生成（過去走原本も含む）',key='common_day_generate'):
+            try:
+                states=common_archive_states([rec]);st.session_state['_common_day_export']=(day.isoformat(),common_sqlite([rec],states))
+                if states[day.isoformat()][1]:st.warning('過去走原本：'+states[day.isoformat()][1])
+            except Exception as exc:st.error(str(exc)[:300])
+        day_export=st.session_state.get('_common_day_export')
+        if day_export and day_export[0]==day.isoformat():
+            st.download_button('選択日のSQLiteをダウンロード',day_export[1],file_name=f'JRA_共通研究_{day:%Y%m%d}.sqlite',key='common_day_download')
+    if st.button('保存済み全開催日をSQLiteに統合',key='common_export_all'):
+        try:
+            with st.spinner('共通DBから全開催日を読み込んでいます…'):
+                records=common_all_days()
+                if not records:raise ValueError('共通DBの保存済み開催日がありません')
+                states=common_archive_states(records)
+                st.session_state['_common_export']=(len(records),common_sqlite(records,states))
+                missing=[d for d,(_,err) in states.items() if err]
+                if missing:st.warning('過去走原本未取得の開催日：'+', '.join(missing))
+        except Exception as exc:st.error(str(exc)[:350])
+    if st.session_state.get('_common_export'):
+        n,data=st.session_state['_common_export']
+        st.download_button(f'全{n}開催日の共通SQLiteをダウンロード',data,file_name='JRA_共通研究.sqlite',key='common_all_download')
+    st.caption('過去走原本は既存の日付別mobile_dataからSQLiteへ収録します。原本未取得日はhistory_sourcesに記録します。市場データはmobile_dataに保持。既存研究DBへの直接上書きはしません。')
+
+
+if st.session_state.get("_common_capture_notice"):
+    st.caption(st.session_state["_common_capture_notice"])
+common_daily_ui(mobile_selected_date)
 
 going_restore_overrides(all_loaded_races)
 going_refresh_ui(all_loaded_races)
