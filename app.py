@@ -12847,8 +12847,6 @@ def render_races(day, date):
             top = [int(x) for x in df.head(4)["horse_no"]]
             with col:
                 st.markdown("**" + label + "**")
-                if label == "新AI":
-                    st.caption("Ver4.7：年次補正時計55%／距離15%／馬場10%／騎手相性20%。上がり・着差の単独加点なし。確率ではない")
                 
                 if ev["metrics"]:
                     score_val = ev["metrics"].get("score", 0)
@@ -12977,15 +12975,22 @@ def render_races(day, date):
                 if label == "旧AI":
                     st.caption("旧AIの指数には騎手相性を使いません。騎手相性は下の新AIで確認できます。")
                 if label == "新AI":
-                    st.caption("新AIはダート年次補正時計55%・距離15%・馬場10%・騎手20%。"
-                               "JRAダート未経験馬のみ、55%の時計枠を芝実績の暫定能力に置換（時計換算ではない）。"
-                               "芝転向評価は未検証で、馬場は中立50点。指数は的中確率ではありません。")
-                    confirmed_going=going_effective(race)
-                    st.caption(f"今回のダート馬場：{confirmed_going or '未確認'}"
-                               + (f" ｜ {race.get('going_source') or '読み込み元'}"
-                                  f" ｜ 確認 {race.get('going_checked_at') or '時刻記録なし'}" if confirmed_going else "")
-                               + " ｜ 馬場適性は直近4走の同じダート馬場だけで採点。")
-                    with st.expander("🏇 騎手相性の根拠・乗り替わりタイプ比較"):
+                    # 表示専用：指数順位・計算・保存データには手を加えない。
+                    compact_df = df.reindex(columns=["horse_no", "name", "ai_score", "jockey", "pop_rank"]).copy()
+                    compact_df["horse_no"] = compact_df["horse_no"].map(_fmt_int)
+                    compact_df["ai_score"] = compact_df["ai_score"].map(lambda v: _fmt_num(v, 2))
+                    compact_df["pop_rank"] = compact_df["pop_rank"].map(_fmt_int)
+                    compact_df["jockey"] = compact_df["jockey"].fillna("—").replace("", "—")
+                    compact_df = compact_df.rename(columns={"horse_no": "馬番", "name": "馬名", "ai_score": "新AI指数", "jockey": "騎手", "pop_rank": "人気"})
+                    st.dataframe(green_placed_rows(compact_df, placed_set, number_col="馬番"), hide_index=True, use_container_width=True)
+                    with st.expander("📊 新AI指数の内訳・評価根拠", expanded=False):
+                        confirmed_going=going_effective(race)
+                        st.caption(f"今回のダート馬場：{confirmed_going or '未確認'}"
+                                   + (f" ｜ {race.get('going_source') or '読み込み元'}"
+                                      f" ｜ 確認 {race.get('going_checked_at') or '時刻記録なし'}" if confirmed_going else "")
+                                   + " ｜ 馬場適性は直近4走の同じダート馬場だけで採点。")
+                        st.dataframe(styled, hide_index=True, use_container_width=True)
+                    with st.expander("🏇 騎手相性の根拠・乗り替わりタイプ比較", expanded=False):
                         jockey_rows=[]
                         for _,hr in df.iterrows():
                             jockey_rows.append({"馬番":int(hr['horse_no']),"馬名":hr.get('name'),
@@ -13011,7 +13016,7 @@ def render_races(day, date):
                             st.caption('騎手評価の理由別頭数：'+', '.join(f'{k} {v}頭' for k,v in reason_counts.items()))
                         st.caption("馬の過去ダートでの位置取りと、ウマピア騎乗履歴から算出した今回騎手のタイプを比較します。"
                                    "人馬コンビの過去実績があれば従来評価を優先します。少数例は中立に近づけます。")
-                    with st.expander("⏱️ 年次補正時計の根拠（各馬の過去走）"):
+                    with st.expander("⏱️ 年次補正時計の根拠（各馬の過去走）", expanded=False):
                         evidence_rows = []
                         for _,hr in df.iterrows():
                             for item in (hr.get('year_clock_evidence') or []):
@@ -13050,7 +13055,8 @@ def render_races(day, date):
                                    "8戦以上は厳密基準、4〜7戦は少標本の代替基準（指数を50点へ縮約）。"
                                    "4戦未満、クラス不明、走破時計不明は無理に推計しません。"
                                    "2026年の参照基準に2026年の着順・時計を使用しません。")
-                st.dataframe(styled, hide_index=True, use_container_width=True)
+                if label != "新AI":
+                    st.dataframe(styled, hide_index=True, use_container_width=True)
                 if placed_set:
                     st.caption("緑色＝結果登録済みの3着以内馬。的中した3連複組合せも緑色で表示します。")
         detected_date = race.get("race_date")
