@@ -11457,6 +11457,33 @@ def confirmed_placed_set(result, expected_key=None, expected_date=None):
     return set(nums)
 
 
+def confirmed_result_for_race(results, target_date, race):
+    """指定日・競馬場・Rが一致する確定結果だけを採用する。
+
+    当日の予想が保存されていないダート競走も、結果が登録されていれば表示する。
+    """
+    if not isinstance(target_date, datetime.date) or not isinstance(results, dict):
+        return None
+    if not race.get("course") or not race.get("race_no"):
+        return None
+    key = race_key(target_date, race)
+    record = results.get(key)
+    if not confirmed_placed_set(record, key, target_date):
+        return None
+    return record
+
+
+def result_payout_text(result):
+    """3連複確定払戻（100円あたり）。不明な払戻を推測しない。"""
+    if not isinstance(result, dict):
+        return "払戻未取得"
+    try:
+        amount = int(result.get("trio_payout_100yen"))
+    except (TypeError, ValueError):
+        return "払戻未取得"
+    return f"3連複払戻：{amount:,}円（100円あたり）" if amount > 0 else "払戻未取得"
+
+
 def placed_horse_html(number, label=''):
     """着順が確定した馬だけ背景色で区別（指数の再計算はしない）。"""
     number = int(number)
@@ -11503,7 +11530,7 @@ def calculate_ai_indices(horses_data):
 
 
 # --- GitHub Private repository persistence ---
-APP_VERSION = "dual-model-5.8-placed-green-restore-20261130"
+APP_VERSION = "dual-model-5.9-result-batch-green-date-20261201"
 
 def score_old_model(horses):
     data = []
@@ -12427,7 +12454,7 @@ sat_date = source_date("土曜日開催")
 sun_date = source_date("日曜日開催")
 special_date = (source_date("指定日開催") if any(r.get("day_label") == "指定日開催" for r in all_loaded_races)
                 else None)
-with st.sidebar.expander("📅 更新データの開催日確認", expanded=True):
+with st.sidebar.expander("📅 更新データの開催日確認", expanded=False):
     for day_label, expected in (("土曜日開催", sat_date), ("日曜日開催", sun_date)):
         records = [r for r in all_loaded_races if r.get("day_label") == day_label]
         dates = sorted({str(r.get("race_date") or "不明") for r in records})
@@ -12444,11 +12471,6 @@ def render_races(day, date):
     # The original records in GitHub are not modified by this filter.
     source_races = [r for r in all_loaded_races if r.get("day_label") == day]
     mismatches = [r for r in source_races if r.get("race_date") != date]
-    # Source audit: show the actual races parsed from the chosen day's workbook.
-    with st.expander("🔎 読み込み元のレース一覧（確認用）", expanded=True):
-        st.caption("ここはGitHubの保存履歴ではなく、選択日のスプレッドシートから取得した内容です。")
-        st.dataframe(pd.DataFrame([{"開催日": str(r.get("race_date") or "不明"), "競馬場": r.get("course"), "R": r.get("race_no"), "レース名": r.get("race_name"), "ダート判定": bool(r.get("is_dirt_race")), "元シート": r.get("sheet_name")} for r in source_races]), hide_index=True, use_container_width=True)
-        st.caption("レースの芝・ダート判定は読み込み元のコース情報に従います。特定のレース番号を日付だけで除外しません。")
     unverified = [r for r in source_races if r.get("horse_numbers_unverified")]
     if unverified:
         st.warning(f"{len(unverified)}レースでExcelの馬番が空欄です。出走順の仮番号で指数を参考計算しますが、実際の馬番との一致が確認できないため、買い目と予想の確定保存は停止します。")
@@ -12577,41 +12599,31 @@ def render_races(day, date):
         results_dict = st.session_state.get("last_good_history", ({}, {}))[1]
         st.warning("GitHub履歴の取得に失敗しました。前回取得済みの結果があれば参考表示します（最新ではない可能性があります）: " + str(history_error))
 
+    # 対象日の登録済み確定結果をすべて表示。推奨外でも検証用の着順・払戻は確認できる。
+    dated_results = []
+    for rr in source_dirt:
+        confirmed = confirmed_result_for_race(results_dict, date, rr)
+        if confirmed is not None:
+            dated_results.append((rr, confirmed))
+    if dated_results:
+        st.markdown(f"**✅ {date:%Y/%m/%d} ダート確定結果（{len(dated_results)}レース）**")
+        for rr, confirmed in sorted(dated_results, key=lambda item: (str(item[0].get('course')), int(item[0].get('race_no') or 0))):
+            horse_names = {int(h['horse_no']): str(h.get('name') or '')
+                           for h in rr.get('horses', []) if h.get('horse_no') is not None}
+            placed_html = ' '.join(
+                f"{place}着 {placed_horse_html(number, horse_names.get(number, ''))}"
+                for place, number in enumerate(confirmed['top3'], 1))
+            st.markdown(f"**{html.escape(str(rr.get('race_name') or ''))}**　{placed_html}　"
+                        f"**{html.escape(result_payout_text(confirmed))}**", unsafe_allow_html=True)
+        st.caption('緑色は確定結果を登録した1～3着馬。結果登録していないレースは着色しません。')
+    elif date < datetime.datetime.now(TRIO_JST).date():
+        st.caption('この指定日の登録済み結果はまだありません。「結果登録」から対象日のダート結果を一括取得できます。')
+
     with st.expander("除外レースと理由"):
         for name, reason in excluded:
             st.write(name, "：", reason)
-    # 芝転向馬が多いレースは推奨評価90点に届かなくても分析できる。
-    # この表示は推奨・買い目確定・ROI集計には使わず、未検証の探索結果と区別。
-    research=[]
-    for rr in source_dirt:
-        if not any(h.get('turf_transfer_histories') for h in rr.get('horses',[])):
-            continue
-        rd=model_frames(rr)['新AI']
-        transfers=rd[rd.get('ability_evidence_type',pd.Series(dtype=object)).eq('芝→ダート暫定評価')]
-        if not transfers.empty:
-            research.append((rr,rd,transfers))
-    if research:
-        with st.expander(f"🧪 芝→ダート挑戦馬の試験評価（{len(research)}レース・推奨判定と別）", expanded=True):
-            st.caption('単勝人気は能力評価に未使用。芝での好走がダートでも再現する保証はありません。'
-                       'レースの評価点90に届かなくても参考比較できますが、ここから予想は自動保存されません。')
-            for rr,rd,transfers in research:
-                st.markdown('**'+rr.get('race_name','対象レース')+'**')
-                ranking=rd[['horse_no','name','ai_score','idx_rank','ability_evidence_type']].head(4)
-                st.caption('暫定混合上位4頭：'+', '.join(f"{int(row.horse_no)}番{row.name}" for row in ranking.itertuples(index=False)))
-                details=[]
-                for _,h in transfers.iterrows():
-                    details.append({'馬番':int(h['horse_no']),'馬名':h['name'],
-                                    '単勝人気（採点に未使用）':h.get('pop_rank'),
-                                    '新AI順位':int(h['idx_rank']),
-                                    '新AI比較指数':round(float(h['ai_score']),2),
-                                    '芝暫定指数':h.get('turf_transfer_score'),
-                                    '芝根拠走数':int(h.get('turf_transfer_run_count') or 0),
-                                    '根拠区分':h.get('turf_transfer_confidence'),
-                                    '今回条件':f"{rr.get('course')}ダ{rr.get('target_distance')}m"})
-                st.dataframe(pd.DataFrame(details),hide_index=True,use_container_width=True)
-                st.caption('ダート年次時計を算出したことにはしません。暫定指数と通常指数は別の根拠体系です。')
     if not selected:
-        st.warning("推奨対象レースはありません。試験評価がある場合は上記を確認してください。")
+        st.warning("推奨対象レースはありません。必要に応じて除外理由を確認してください。")
         return
     for race, evaluations in selected:
         st.subheader("🏇 " + race["race_name"])
@@ -12619,7 +12631,7 @@ def render_races(day, date):
             st.warning("馬番が空欄のExcelです。以下の順位は仮の出走順であり、実際の馬番ではありません。予想確定保存は無効です。")
         
         r_key = race_key(date, race)
-        res_data = results_dict.get(r_key)
+        res_data = confirmed_result_for_race(results_dict, date, race)
         placed_set = confirmed_placed_set(res_data, r_key, date)
         if placed_set:
             horse_names = {int(h.get('horse_no')): h.get('name', '')
@@ -12628,6 +12640,7 @@ def render_races(day, date):
                 f"{i}着 " + placed_horse_html(num, horse_names.get(num, ''))
                 for i, num in enumerate(res_data['top3'], 1))
             st.markdown('**✅ 確定結果（登録済み）**：' + placed_html, unsafe_allow_html=True)
+            st.markdown('**' + result_payout_text(res_data) + '**')
             st.caption('緑色＝確定1～3着馬。旧AI・新AI両方の指数表でも該当馬の行を緑色で表示します。')
 
         a, b = st.columns(2)
@@ -12664,7 +12677,7 @@ def render_races(day, date):
 
         # 単勝・3連複の価格と市場人気は内部処理にのみ使用。
         # ユーザー指定によりオッズ一覧・3連複人気表は画面表示しない。
-        with st.expander("両モデルの全馬指数・買い目", expanded=bool(placed_set)):
+        with st.expander("両モデルの全馬指数・買い目", expanded=False):
             for label, ev in evaluations.items():
                 df = ev["df"]
                 st.markdown("**" + label + "**")
@@ -13476,7 +13489,7 @@ with st.expander("🏇 ウマピア｜騎手タイプの照合・再取得", exp
         st.caption('先に出走表と過去成績を取得してください。')
 
 
-with st.expander("🏇 騎手取得・分析の診断／不足分の再取得", expanded=True):
+with st.expander("🏇 騎手取得・分析の診断／不足分の再取得", expanded=False):
     saved_races=st.session_state.get('mobile_scraped_races') or []
     entries=st.session_state.get('mobile_entries') or []
     histories=st.session_state.get('mobile_histories') or []
@@ -13920,6 +13933,108 @@ def result_can_fetch(key, prediction, races, now=None):
     return True
 
 
+def result_batch_for_day(target_date, races, known_results=None, include_all_races=True):
+    """対象日JRAダートレースの確定結果・3連複払戻を照合してGitHubへ保存。
+
+    既存の確定結果を上書きしない。対象日を確認できないページ、芝・障害、
+    未確定や同着の結果は保存しない。予想・オッズ・過去走は変更しない。
+    """
+    known_results = known_results or {}
+    seen = {}
+    log = []
+    for race in races:
+        if race.get('race_date') != target_date or not race.get('is_dirt_race') or race.get('surface_conflict'):
+            continue
+        rid = trio_race_id(race)
+        if not rid:
+            log.append({'対象':race.get('race_name','不明'), '状態':'ID未確定', '内容':'開催IDを確認できません'})
+            continue
+        seen[rid] = race
+    candidates = set(seen)
+    if include_all_races:
+        with mobile_browser_session() as session:
+            try:
+                discovered, discovery_log = mobile_discover_race_ids(target_date, session, min_race=1, max_race=12)
+                candidates.update(discovered)
+                if not discovered:
+                    log.append({'対象':'開催ID探索','状態':'参考','内容':'他レースのIDを特定できず、出走表取得済みのレースのみ実施'})
+            except Exception as exc:
+                log.append({'対象':'開催ID探索','状態':'参考','内容':str(exc)[:170]})
+    saved, skipped = 0, 0
+    total = max(len(candidates), 1)
+    progress = st.progress(0.0, text='確定結果と3連複払戻を照合中')
+    try:
+        for index, netkeiba_id in enumerate(sorted(candidates), 1):
+            venue = next((name for name, code in TRIO_VENUE_CODES.items() if code == netkeiba_id[4:6]), None)
+            race_no = int(netkeiba_id[-2:])
+            label = f'{venue or "不明"} {race_no}R'
+            progress.progress(index / total, text=f'結果照合 {index}/{total}件：{label}')
+            if not venue or netkeiba_id[:4] != str(target_date.year):
+                log.append({'対象':label,'状態':'ID不整合','内容':netkeiba_id})
+                continue
+            race = seen.get(netkeiba_id)
+            key = f'{target_date.isoformat()}_{venue}_{race_no:02d}R'
+            path = f'results/{target_date.year}/{key}.json'
+            if key in known_results:
+                skipped += 1
+                log.append({'対象':label,'状態':'既存結果保護','内容':'登録済みのため上書きしません'})
+                continue
+            try:
+                already, _ = get_record(path)
+                if already is not None:
+                    skipped += 1
+                    log.append({'対象':label,'状態':'既存結果保護','内容':'GitHubで登録済み'})
+                    continue
+                if race is None:
+                    # 読み込み元になかったレースは出走表の「当日・ダート」を厳密照合する。
+                    page = mobile_get_soup(
+                        f'https://race.netkeiba.com/race/shutuba.html?race_id={netkeiba_id}', tries=1)
+                    mobile_validate_race_page(page, netkeiba_id, target_date)
+                    surface, _, _ = mobile_race_surface(page)
+                    if surface != 'ダート':
+                        log.append({'対象':label,'状態':'対象外', '内容':'ダートと確認できないため保存しません'})
+                        continue
+                    race_name = label
+                else:
+                    race_name = race.get('race_name') or label
+                prediction = {'race_id':key,'race_date':target_date.isoformat(),
+                              'course':venue,'race_no':race_no,
+                              'race_name':race_name, 'netkeiba_race_id':netkeiba_id}
+                if not result_can_fetch(key, prediction, races):
+                    log.append({'対象':label,'状態':'発走前','内容':'結果はまだ取得できません'})
+                    continue
+                result = result_get_public(key, prediction, races)
+                now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                record = {'race_id':key,'race_date':target_date.isoformat(),
+                          'course':venue,'race_no':race_no,
+                          'top3':[int(v) for v in result['top3']],
+                          'trio_payout_100yen':int(result['trio_payout_100yen']),
+                          'saved_at_utc':now, 'updated_at_utc':now, 'revision_history':[],
+                          'result_source':{k:result[k] for k in ('source','source_url','fetched_at_utc')}}
+                if put_record(path, record):
+                    # 保存成功を読み戻してから件数へ加える。
+                    checked, _ = get_record(path)
+                    if (not confirmed_placed_set(checked, key, target_date)
+                            or int(checked.get('trio_payout_100yen',0)) != int(result['trio_payout_100yen'])):
+                        raise RuntimeError('GitHubへの保存結果の読み戻し照合に失敗しました')
+                    saved += 1
+                    log.append({'対象':label,'状態':'登録成功',
+                                '内容':f"1-3着 {result['top3']}／3連複 {int(result['trio_payout_100yen']):,}円"})
+                else:
+                    skipped += 1
+                    log.append({'対象':label,'状態':'既存結果保護','内容':'同時登録を検知したため上書きしません'})
+            except Exception as exc:
+                log.append({'対象':label,'状態':'取得・保存失敗','内容':type(exc).__name__ + ': ' + str(exc)[:190]})
+            time.sleep(.15)
+    finally:
+        progress.empty()
+    if saved:
+        read_all_history.clear()
+        st.session_state.pop('last_good_history', None)
+    return {'date':target_date.isoformat(), 'saved':saved, 'existing':skipped,
+            'rows':log,'candidates':len(candidates)}
+
+
 going_restore_overrides(all_loaded_races)
 going_refresh_ui(all_loaded_races)
 
@@ -13928,25 +14043,73 @@ tab_labels = ["📅 土曜推奨", "📅 日曜推奨"]
 if special_date is not None:
     tab_labels.append("📅 指定日推奨")
 tab_labels += ["📝 結果登録", "📊 長期成績"]
-tabs = st.tabs(tab_labels)
-with tabs[0]:
+# st.tabs は必ず1枚目を開くため、初期値「閉じる」の画面切替に変更。
+# 内部には既存の詳細 expander が多数あるので、expander の入れ子を避ける。
+selected_panel = st.radio("📂 表示する画面（初期状態：すべて閉じる）",
+                          ["閉じる"] + tab_labels, index=0, horizontal=True,
+                          key="jra_main_panel_20261201")
+if selected_panel == "📅 土曜推奨":
     render_races("土曜日開催", sat_date)
-with tabs[1]:
+if selected_panel == "📅 日曜推奨":
     render_races("日曜日開催", sun_date)
-next_tab_index = 2
-if special_date is not None:
-    with tabs[next_tab_index]:
-        render_races("指定日開催", special_date)
-    next_tab_index += 1
-t3, t4 = tabs[next_tab_index:next_tab_index+2]
+if special_date is not None and selected_panel == "📅 指定日推奨":
+    render_races("指定日開催", special_date)
 
-with t3:
+if selected_panel == "📝 結果登録":
     st.subheader("確定結果の登録・訂正")
     if saved_notice := st.session_state.pop("result_saved_notice", None):
         st.success(saved_notice)
     if st.button("🔄 保存済み履歴を読み直す", key="refresh_history"):
         read_all_history.clear()
         st.rerun()
+    # 一括取得は予想確定の有無によらず、この開催日のダート全競走を対象とする。
+    available_days = sorted({r.get('race_date') for r in all_loaded_races
+                             if isinstance(r.get('race_date'), datetime.date) and r.get('is_dirt_race')})
+    if available_days:
+        today_jst = datetime.datetime.now(TRIO_JST).date()
+        default_day = today_jst if today_jst in available_days else available_days[-1]
+        st.markdown('**📥 当日のダートレース結果を一括取得**')
+        batch_date = st.selectbox('取得対象の開催日', available_days,
+                                  index=available_days.index(default_day),
+                                  format_func=lambda d: d.strftime('%Y-%m-%d (%a)'),
+                                  key='batch_result_date_20261201')
+        all_jra_races = st.checkbox('当日の1～12Rも確認（読み込み元にないレースを含む）',
+                                    value=True, key='batch_result_include_all_20261201')
+        if st.button('📥 選択日のダート全レースの確定結果・3連複払戻を一括取得して登録',
+                     key='batch_result_fetch_20261201', use_container_width=True):
+            try:
+                _, existing_results = read_all_history()
+                with st.spinner('確定結果の照合・GitHub保存中。既存結果は上書きしません…'):
+                    batch_report = result_batch_for_day(batch_date, all_loaded_races,
+                                 known_results=existing_results, include_all_races=all_jra_races)
+                st.session_state['batch_result_last_report_20261201'] = batch_report
+                st.rerun()
+            except Exception as exc:
+                st.error('一括取得を停止しました：' + type(exc).__name__ + ': ' + str(exc)[:230])
+        batch_report = st.session_state.get('batch_result_last_report_20261201')
+        if batch_report and batch_report.get('date') == batch_date.isoformat():
+            st.info(f"一括取得結果：新規{batch_report['saved']}件／既存保護{batch_report['existing']}件／"
+                    f"確認候補{batch_report['candidates']}件。失敗は一覧で確認してください。")
+            with st.expander('一括取得の結果詳細（成功・対象外・取得失敗）', expanded=False):
+                st.dataframe(pd.DataFrame(batch_report['rows']), hide_index=True, use_container_width=True)
+        # この日に保存されている結果は、予想を保存していないレースも表示する。
+        try:
+            _, current_results = read_all_history()
+            day_results = [v for v in current_results.values()
+                           if isinstance(v,dict) and v.get('race_date') == batch_date.isoformat()
+                           and confirmed_placed_set(v, v.get('race_id'), batch_date)]
+            if day_results:
+                table = []
+                for record in sorted(day_results, key=lambda v: str(v.get('race_id'))):
+                    table.append({'レース':record.get('race_id'),
+                                  '1着':record['top3'][0], '2着':record['top3'][1], '3着':record['top3'][2],
+                                  '3連複払戻（100円）':result_payout_text(record)})
+                with st.expander(f'📋 {batch_date:%Y/%m/%d}の登録済み結果（{len(table)}レース）', expanded=False):
+                    st.dataframe(pd.DataFrame(table), hide_index=True, use_container_width=True)
+        except Exception as exc:
+            st.caption('保存済み結果の一覧取得に失敗: ' + str(exc)[:150])
+    else:
+        st.caption('一括取得の対象となる開催日がありません。先に当日の出走表を取得してください。')
     try:
         predictions, results = read_all_history()
         if not predictions:
@@ -14071,7 +14234,7 @@ with t3:
     except Exception as e:
         st.error("履歴取得に失敗: " + str(e))
 
-with t4:
+if selected_panel == "📊 長期成績":
     st.subheader("長期成績：モデル別")
     try:
         predictions, results = read_all_history()
