@@ -11733,29 +11733,25 @@ def github_request(method, path, payload=None):
 
 
 def get_record(path):
-    match = re.fullmatch(r"(predictions|results)/\d{4}/([^/\\]+)\.json", path)
-    if not match and re.fullmatch(r"mobile_data/\d{4}-\d{2}-\d{2}\.json", path):
-        match = re.fullmatch(r"mobile_data/(\d{4}-\d{2}-\d{2})\.json", path)
-        match_kind = "snapshots"
-    elif not match and path == MOBILE_ARCHIVE_LATEST:
+    record_match = re.fullmatch(r"(predictions|results)/\\d{4}/([^/\\\\]+)\\.json", path)
+    snapshot_match = re.fullmatch(r"mobile_data/(\\d{4}-\\d{2}-\\d{2})\\.json", path)
+    if path == MOBILE_ARCHIVE_LATEST:
         records = drive_db_store.read_records("snapshots")
         return records.get("latest"), None
-    else:
-        match_kind = match.group(1) if match else None
-    if match:
-        kind = match_kind or match.group(1)
-        key = match.group(2) if match.group(2) is not None else match.group(1)
+    if record_match:
+        kind, key = record_match.group(1), record_match.group(2)
         records = drive_db_store.read_records(kind)
-        record = records.get(key)
-        return record, None
+        return records.get(key), None
+    if snapshot_match:
+        records = drive_db_store.read_records("snapshots")
+        return records.get(snapshot_match.group(1)), None
     item = github_request("GET", path)
     if item is None:
         return None, None
     if item.get("type") != "file":
         raise RuntimeError("保存先がファイルではありません: " + path)
-    raw = base64.b64decode(item["content"].replace("\n", ""))
+    raw = base64.b64decode(item["content"].replace("\\n", ""))
     return json.loads(raw.decode("utf-8")), item["sha"]
-
 
 def put_record(path, record, overwrite=False):
     match = re.fullmatch(r"(predictions|results)/\d{4}/([^/\\]+)\.json", path)
