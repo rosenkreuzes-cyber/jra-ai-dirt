@@ -39,17 +39,47 @@ def _session():
     return AuthorizedSession(creds)
 
 
+def _raise_for_drive_error(response):
+    """Keep Google's structured permission/API error visible in app diagnostics."""
+    if response.status_code < 400:
+        return
+    try:
+        body = response.json()
+    except Exception:
+        body = {}
+    error = body.get("error", {}) if isinstance(body, dict) else {}
+    details = []
+    if isinstance(error, dict):
+        if error.get("status"):
+            details.append(str(error["status"]))
+        for item in error.get("errors", []) or []:
+            if isinstance(item, dict):
+                reason = item.get("reason")
+                message = item.get("message")
+                if reason:
+                    details.append(str(reason))
+                if message:
+                    details.append(str(message))
+        for item in error.get("details", []) or []:
+            if isinstance(item, dict) and item.get("reason"):
+                details.append(str(item["reason"]))
+        if error.get("message"):
+            details.append(str(error["message"]))
+    detail = " / ".join(dict.fromkeys(details)) or str(response.reason or "詳細なし")
+    raise RuntimeError(f"Google Drive API HTTP {response.status_code}: {detail}")
+
+
 def _metadata(session):
     r = session.get(API + RACE_DB_FILE_ID,
                     params={"fields": "id,name,size,md5Checksum,version"}, timeout=60)
-    r.raise_for_status()
+    _raise_for_drive_error(r)
     return r.json()
 
 
 def _download(session, path: Path):
     before = _metadata(session)
     r = session.get(API + RACE_DB_FILE_ID, params={"alt": "media"}, stream=True, timeout=(30, 180))
-    r.raise_for_status()
+    _raise_for_drive_error(r)
     md5 = hashlib.md5()
     with path.open("wb") as f:
         for chunk in r.iter_content(CHUNK):
@@ -87,7 +117,7 @@ def _upload(session, path: Path, before):
         params={"uploadType": "resumable", "fields": "id,name,size,md5Checksum,version"},
         headers={"X-Upload-Content-Type": "application/vnd.sqlite3",
                  "X-Upload-Content-Length": str(size)}, json={}, timeout=60)
-    init.raise_for_status()
+    _raise_for_drive_error(init)
     url = init.headers.get("Location")
     if not url:
         raise RuntimeError("Driveの再開可能アップロードURLを取得できません")
@@ -103,7 +133,7 @@ def _upload(session, path: Path, before):
                 result = r.json()
                 break
             if r.status_code != 308:
-                r.raise_for_status()
+                _raise_for_drive_error(r)
                 raise RuntimeError(f"Drive upload returned HTTP {r.status_code}")
             start = end + 1
         else:
@@ -256,3 +286,4 @@ def write_snapshots(races):
         finally: con.close()
         _upload(session,temp,before); shutil.move(str(temp),str(path))
     finally: temp.unlink(missing_ok=True)
+
