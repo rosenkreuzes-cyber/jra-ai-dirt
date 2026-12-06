@@ -11733,8 +11733,8 @@ def github_request(method, path, payload=None):
 
 
 def get_record(path):
-    record_match = re.fullmatch(r"(predictions|results)/\\d{4}/([^/\\\\]+)\\.json", path)
-    snapshot_match = re.fullmatch(r"mobile_data/(\\d{4}-\\d{2}-\\d{2})\\.json", path)
+    record_match = re.fullmatch(r"(predictions|results)/\d{4}/([^/\\]+)\.json", path)
+    snapshot_match = re.fullmatch(r"mobile_data/(\d{4}-\d{2}-\d{2})\.json", path)
     if path == MOBILE_ARCHIVE_LATEST:
         records = drive_db_store.read_records("snapshots")
         return records.get("latest"), None
@@ -11750,7 +11750,7 @@ def get_record(path):
         return None, None
     if item.get("type") != "file":
         raise RuntimeError("保存先がファイルではありません: " + path)
-    raw = base64.b64decode(item["content"].replace("\\n", ""))
+    raw = base64.b64decode(item["content"].replace("\n", ""))
     return json.loads(raw.decode("utf-8")), item["sha"]
 
 def put_record(path, record, overwrite=False):
