@@ -11489,7 +11489,7 @@ def calculate_ai_indices(horses_data):
 
 
 # --- GitHub Private repository persistence ---
-APP_VERSION = "dual-model-5.8-evidence-aware-snapshot-20261121"
+APP_VERSION = "dual-model-5.8-drive-save-retry-20261206"
 
 def score_old_model(horses):
     data = []
@@ -13369,6 +13369,17 @@ if st.button("📲 出走表＋過去成績＋ウマピア騎手を一括取得"
 if st.session_state.get("mobile_persist_status"):
     message = st.session_state["mobile_persist_status"]
     (st.warning if message.startswith("⚠️") else st.success)(message)
+    if message.startswith("⚠️") and st.session_state.get("mobile_scraped_races"):
+        if st.button("💾 取得済みデータのDrive DB保存を再試行", key="mobile_retry_drive_save",
+                     use_container_width=True):
+            try:
+                with st.spinner("取得済みの出走表・過去走・騎手情報をDrive DBへ保存中..."):
+                    saved_path = mobile_save_drive_db()
+                st.session_state["mobile_persist_status"] = (
+                    "取得済みの全レース・過去走・騎手履歴をDrive DBに保存しました: " + saved_path)
+                st.rerun()
+            except Exception as save_exc:
+                st.error("Drive DBへの保存再試行に失敗しました: " + str(save_exc))
 
 with st.expander("🏇 ウマピア｜騎手タイプの照合・再取得", expanded=False):
     st.caption("ウマピアの開催日前の騎乗履歴から位置取りタイプを算出。人馬コンビ実績がない場合に馬の脚質と照合します。")
