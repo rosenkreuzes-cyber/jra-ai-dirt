@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import datetime
 import os
 import shutil
 import sqlite3
@@ -142,6 +143,59 @@ def read_records(kind: str):
         raise
     finally:
         con.close()
+
+
+def read_horse_histories(horse_ids: Iterable[str], target_date):
+    """Read already-collected horse histories from the unified Drive SQLite DB.
+
+    Only pre-race dated rows are returned. Missing IDs remain absent so callers
+    can fetch those horses from the live source without replacing good data.
+    """
+    ids = sorted({str(value) for value in horse_ids if str(value).isdigit()})
+    if not ids:
+        return {}
+    cutoff = str(target_date)[:10]
+    session = _session()
+    path, _ = _ensure_local(session)
+    con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    result = {}
+    try:
+        for start in range(0, len(ids), 800):
+            batch = ids[start:start + 800]
+            placeholders = ",".join("?" for _ in batch)
+            rows = con.execute(
+                f"SELECT horse_id,payload_json FROM jra_seed_v3_horses WHERE horse_id IN ({placeholders})",
+                batch,
+            )
+            for horse_id, raw in rows:
+                payload = json.loads(raw or "{}")
+                history = payload.get("履歴")
+                if not isinstance(history, list):
+                    continue
+                clean = []
+                for row in history:
+                    if not isinstance(row, dict):
+                        continue
+                    value = str(row.get("日付ISO") or row.get("日付") or "")[:10].replace("/", "-")
+                    try:
+                        parsed = datetime.date.fromisoformat(value)
+                    except ValueError:
+                        continue
+                    if parsed.isoformat() >= cutoff:
+                        continue
+                    normalized = dict(row)
+                    normalized["日付"] = parsed.isoformat()
+                    normalized["馬ID"] = str(horse_id)
+                    clean.append(normalized)
+                clean.sort(key=lambda row: row["日付"], reverse=True)
+                if clean:
+                    result[str(horse_id)] = clean
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc):
+            raise
+    finally:
+        con.close()
+    return result
 
 
 def write_records(kind: str, records: Iterable[dict], overwrite: bool = True):

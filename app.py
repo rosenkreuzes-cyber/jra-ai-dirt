@@ -9797,70 +9797,6 @@ def summarize_history_exclusions(races):
     }
 
 
-def parse_workbook_bytes(data, day_label):
-    from openpyxl import load_workbook
-    workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-    try:
-        races = []
-        for sheet in workbook.worksheets:
-            races.extend(parse_sheet_rows(sheet.values, day_label, sheet.title))
-        return races
-    finally:
-        workbook.close()
-
-
-SOURCES = [
-    {"id": "14Zn-qUtrbhvNIXJXfNoB8hLfFXLzzeRf-jI3qBDZI_Q", "day_label": "土曜日開催"},
-    {"id": "1oI_Z6cqjDjQP9C81WsLJ5GgfTMqNw7mbiH2N9N9b780", "day_label": "日曜日開催"},
-]
-
-
-def download_workbook(file_id):
-    candidates = [
-        ("Googleスプレッドシート形式", f"https://docs.google.com/spreadsheets/d/{file_id}/export?format=xlsx"),
-        ("Google DriveのExcelファイル", f"https://drive.google.com/uc?export=download&id={file_id}"),
-    ]
-    failures = []
-    for label, url in candidates:
-        try:
-            request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
-            with urllib.request.urlopen(request, timeout=35) as response:
-                content = response.read()
-            if not zipfile.is_zipfile(io.BytesIO(content)):
-                preview = content[:200].decode("utf-8", errors="replace").replace("\n", " ")
-                failures.append(f"{label}: Excelではない応答 ({len(content)} bytes, {preview[:90]!r})")
-                continue
-            with zipfile.ZipFile(io.BytesIO(content)) as z:
-                if "xl/workbook.xml" not in z.namelist():
-                    failures.append(f"{label}: ExcelブックではないZIP")
-                    continue
-            return content, label
-        except HTTPError as exc:
-            failures.append(f"{label}: HTTP {exc.code} {exc.reason}")
-        except (URLError, TimeoutError, OSError) as exc:
-            failures.append(f"{label}: 通信エラー {type(exc).__name__}: {exc}")
-        except Exception as exc:
-            failures.append(f"{label}: {type(exc).__name__}: {exc}")
-    raise RuntimeError(" / ".join(failures))
-
-
-@st.cache_data(ttl=60)
-def load_races_from_google_drive():
-    races, errors, diagnostics = [], [], []
-    for source in SOURCES:
-        day = source["day_label"]
-        try:
-            content, method = download_workbook(source["id"])
-            parsed = parse_workbook_bytes(content, day)
-            races.extend(parsed)
-            diagnostics.append(f"{day}: {method}から {len(parsed)} レースを取得 / 馬番空欄レース {sum(bool(r.get('horse_numbers_unverified')) for r in parsed)}件")
-            if not parsed:
-                errors.append(f"{day}: Excelは取得できましたが、レースを解析できませんでした")
-        except Exception as exc:
-            errors.append(f"{day}: {exc}")
-    return races, errors, diagnostics
-
-
 # ============================================================
 # スマートフォンから直接取得（Colab不要）
 # netkeiba公開ページをStreamlitサーバー側で取得する。
@@ -10824,7 +10760,7 @@ def going_refresh_ui(races):
                             ("target_going","going_source","going_observed_at","going_checked_at","going_source_url")}
                 if report["refreshed"] and st.session_state.get("mobile_scraped_races"):
                     try:
-                        mobile_save_github()
+                        mobile_save_drive_db()
                     except Exception as exc:
                         report["save_error"]=str(exc)[:160]
                 st.session_state["going_refresh_report"]=report
@@ -11356,7 +11292,23 @@ def mobile_fetch_date(target_date, min_race=6, max_race=12):
         e["馬ID"] for e in entries if e["レースID"] in debut_race_ids
     }
     eligible_horses = [one for one in entries_by_horse.items() if one[0] not in debut_ids]
-    histories = {hid: [] for hid in debut_ids}
+    # まず統合Drive DBの全過去走を馬IDで照合する。DBに存在する履歴は
+    # netkeibaへ再取得せず、未収録の馬だけをオンライン補完する。
+    try:
+        histories = drive_db_store.read_horse_histories(
+            (hid for hid, _ in eligible_horses), target_date.isoformat())
+        db_history_error = ""
+    except Exception as exc:
+        histories = {}
+        db_history_error = f"{type(exc).__name__}: {str(exc)[:220]}"
+        diagnostics.append({"レースID":"", "処理結果":"Drive DB過去走検索失敗",
+                            "取得頭数":0, "理由":db_history_error,
+                            "取得日時JST":datetime.datetime.now(TRIO_JST).isoformat(timespec="seconds")})
+    for hid in debut_ids:
+        histories[hid] = []
+    database_history_horses = set(histories) - debut_ids
+    database_history_runs = sum(len(rows) for rows in histories.values())
+    online_history_horses = [one for one in eligible_horses if one[0] not in histories]
     horse_errors = {}
     excluded_same_day = 0
     excluded_no_date = 0
@@ -11382,7 +11334,7 @@ def mobile_fetch_date(target_date, min_race=6, max_race=12):
         except Exception as exc:
             return hid, [], 0, 0, str(exc)[:250]
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-        futures = [pool.submit(fetch_horse, one) for one in eligible_horses]
+        futures = [pool.submit(fetch_horse, one) for one in online_history_horses]
         for i, future in enumerate(concurrent.futures.as_completed(futures), 1):
             hid, rows, skip_day, skip_unknown, error = future.result()
             histories[hid] = rows
@@ -11392,7 +11344,7 @@ def mobile_fetch_date(target_date, min_race=6, max_race=12):
             if error:
                 horse_errors[hid] = error
             progress.progress(.3 + .7 * i/max(len(futures), 1),
-                              text=f"各馬の過去成績 {i}/{len(futures)}頭")
+                              text=f"Drive DB未収録馬の過去成績 {i}/{len(futures)}頭")
     progress.empty()
     # 新馬のみの開催では、過去走0件は正常。履歴対象馬がいる場合だけ診断する。
     if eligible_horses and not any(histories.get(hid) for hid, _ in eligible_horses):
@@ -11434,7 +11386,11 @@ def mobile_fetch_date(target_date, min_race=6, max_race=12):
             "history_zero_non_debut":empty_eligible,
             "excluded_today_or_later":excluded_same_day, "excluded_unknown_date":excluded_no_date,
             "history_errors":len(horse_errors), "history_zero_rows":sum(not v for v in histories.values()),
-            "history_fetch_url":"https://db.netkeiba.com/horse/result/{馬ID}/",
+            "history_fetch_url":"Drive統合DB、未収録分のみnetkeiba補完",
+            "history_db_horses":len(database_history_horses),
+            "history_db_runs":database_history_runs,
+            "history_online_horses":len(online_history_horses),
+            "history_db_error":db_history_error,
             "jockey_now_present":sum(bool(e.get("騎手")) for e in entries),
             "jockey_now_total":len(entries),
             "jockey_past_present":sum(bool(r.get("騎手")) for r in all_history),
@@ -12095,7 +12051,7 @@ def mobile_state_from_session():
     return state
 
 
-def mobile_save_github():
+def mobile_save_drive_db():
     """直接取得の全データを日付別に保存。市場データだけではない。"""
     state = mobile_state_from_session()
     meta = state.get("mobile_scrape_meta") or {}
@@ -12118,7 +12074,7 @@ def mobile_save_github():
     return path
 
 
-def mobile_read_github(target_date=None):
+def mobile_read_drive_db(target_date=None):
     if target_date is None:
         pointer, _ = get_record(MOBILE_ARCHIVE_LATEST)
         if pointer is None:
@@ -12269,13 +12225,13 @@ def mobile_try_autorestore():
         return
     st.session_state["mobile_auto_restore_tried"] = True
     try:
-        saved = mobile_read_github()
+        saved = mobile_read_drive_db()
         if saved:
             mobile_apply_restored_state(saved)
     except Exception as exc:
         st.session_state["mobile_restore_error"] = (
-            f"GitHubの直接取得データを復元できませんでした: {type(exc).__name__}: {exc}。"
-            "Google Driveの旧データへ切り替わる可能性があります。"
+            f"Drive DBの直接取得データを復元できませんでした: {type(exc).__name__}: {exc}。"
+            "開催日取得後に出走表・過去成績の取得を実行してください。"
         )
 
 
@@ -12419,30 +12375,18 @@ def win_apply_snapshots_to_races(snapshots, races, entries):
     return updated
 
 
-# 予想計算に使うデータは、常に「最新の直接取得」をDriveより優先する。
+# Drive DB保存済みスナップショットを起動時に復元する。Excel読込には戻さない。
 mobile_try_autorestore()
-all_loaded_races, load_errors, load_diagnostics = load_races_from_google_drive()
-
-# 同一曜日のDrive旧データより、直接取得データを必ず優先する。
-# 条件変更・画面再実行でもsession_stateを保持し、新セッションはGitHubから復元する。
-mobile_saved = st.session_state.get("mobile_scraped_races", [])
-if mobile_saved:
-    mobile_days = {r.get("day_label") for r in mobile_saved}
-    all_loaded_races = [r for r in all_loaded_races if r.get("day_label") not in mobile_days] + mobile_saved
-    load_diagnostics.append(f"スマホ直接取得：{len(mobile_saved)}ダートレース / "
-                            f"{st.session_state.get('mobile_scrape_meta',{}).get('fetched_at','')} JST")
-
-if load_errors:
-    with st.expander("データ取得診断", expanded=True):
-        for msg in load_diagnostics:
-            st.success(msg)
-        for msg in load_errors:
-            st.error(msg)
+all_loaded_races = list(st.session_state.get("mobile_scraped_races") or [])
+load_errors = []
+load_diagnostics = ([f"Drive DBから復元：{len(all_loaded_races)}レース"] if all_loaded_races else [])
+if st.session_state.get("mobile_restore_error"):
+    st.error("Drive DBの読込診断: " + st.session_state["mobile_restore_error"])
 
 
 if st.session_state.get("drive_refresh_notice"):
     st.info(st.session_state.pop("drive_refresh_notice"))
-# GitHub直接取得データの自動復元エラーは session_state に保存。画面通知は省略。
+# Drive DB直接取得データの自動復元エラーは session_state に保存。
 if st.session_state.get("mobile_scraped_races"):
     saved_meta = st.session_state.get("mobile_scrape_meta", {})
     st.info(f"📌 予想の使用データ：直接取得 {saved_meta.get('date','日付不明')} "
@@ -12458,7 +12402,9 @@ def source_date(day_label):
     records = [r for r in all_loaded_races if r.get("day_label") == day_label]
     dates = sorted({r.get("race_date") for r in records if isinstance(r.get("race_date"), datetime.date)})
     unknown = sum(not isinstance(r.get("race_date"), datetime.date) for r in records)
-    if not records or len(dates) != 1 or unknown:
+    if not records:
+        return None
+    if len(dates) != 1 or unknown:
         st.error(f"{day_label}: 開催日を確定できません（取得{len(records)}件・日付候補{len(dates)}種類・日付不明{unknown}件）。保存を停止します。")
         return None
     return dates[0]
@@ -12474,12 +12420,12 @@ def render_races(day, date):
     # The original records in GitHub are not modified by this filter.
     source_races = [r for r in all_loaded_races if r.get("day_label") == day]
     mismatches = [r for r in source_races if r.get("race_date") != date]
-    # Source audit: show the actual races parsed from the chosen day's workbook.
+    # Source audit: show races restored from the Drive DB snapshot.
     unverified = [r for r in source_races if r.get("horse_numbers_unverified")]
     if unverified:
-        st.warning(f"{len(unverified)}レースでExcelの馬番が空欄です。出走順の仮番号で指数を参考計算しますが、実際の馬番との一致が確認できないため、買い目と予想の確定保存は停止します。")
+        st.warning(f"{len(unverified)}レースで馬番を確認できません。出走順の仮番号で指数を参考計算しますが、実際の馬番との一致が確認できないため、買い目と予想の確定保存は停止します。")
     if not source_races:
-        st.error(f"{day}: 読み込みレース0件です。Google Driveの参照先・公開設定、またはExcelの形式を確認してください。")
+        st.info(f"{day}: Drive DBに開催スナップショットがありません。下の取得欄から開催日を指定してください。")
         return
     if date is None:
         st.error(f"{day}: 開催日を確定できません。読み込みレース{len(source_races)}件、日付不明または複数の日付があります。")
@@ -12514,7 +12460,7 @@ def render_races(day, date):
                 report.setdefault('errors', []).extend(repair_log)
                 if direct:
                     try:
-                        mobile_save_github()
+                        mobile_save_drive_db()
                     except Exception as exc:
                         report['errors'].append('直接取得データの保存未完了: '+str(exc)[:160])
             st.session_state.setdefault('_jm_date_refresh_report',{})[date.isoformat()]=report
@@ -12538,7 +12484,7 @@ def render_races(day, date):
                        if r.get('race_date')==date and r.get('is_dirt_race')]
         options={str(r.get('netkeiba_race_id')):r for r in saved_for_day if r.get('netkeiba_race_id')}
         if not options:
-            st.caption('この開催日の直接取得データがありません。直接取得データまたはGitHub保存分を復元してください。')
+            st.caption('この開催日の直接取得データがありません。Drive DBから復元するか、開催日を指定して取得してください。')
         else:
             choice=st.selectbox('修復するレース',list(options),
                                 format_func=lambda rid:options[rid].get('race_name',rid),
@@ -12569,9 +12515,9 @@ def render_races(day, date):
                         report=mobile_repair_race_histories(date,choice,force_all=do_all)
                         if report.get('repaired'):
                             try:
-                                report['save_path']=mobile_save_github()
+                                report['save_path']=mobile_save_drive_db()
                             except Exception as exc:
-                                report['warnings'].append('復元データのGitHub保存失敗：'+str(exc)[:180])
+                                report['warnings'].append('Drive DBへの保存失敗：'+str(exc)[:180])
                         st.session_state['last_history_repair_report']=report
                         st.rerun()
                     except Exception as exc:
@@ -12582,7 +12528,7 @@ def render_races(day, date):
                     f" 時計算出可能 {report.get('clock_restored',0)}頭。"
                     f" 未評価馬番：{report.get('still_missing',[])}")
             if report.get('save_path'):
-                st.caption('GitHub保存：'+report['save_path'])
+                st.caption('Drive DB保存：'+report['save_path'])
             for m in report.get('warnings',[]):
                 st.warning(m)
             if report.get('details'):
@@ -12625,7 +12571,7 @@ def render_races(day, date):
     for race, evaluations in selected:
         st.subheader("🏇 " + race["race_name"])
         if race.get("horse_numbers_unverified"):
-            st.warning("馬番が空欄のExcelです。以下の順位は仮の出走順であり、実際の馬番ではありません。予想確定保存は無効です。")
+            st.warning("馬番が未確認です。以下の順位は仮の出走順であり、実際の馬番ではありません。予想確定保存は無効です。")
         
         r_key = race_key(date, race)
         res_data = results_dict.get(r_key)
@@ -13397,9 +13343,9 @@ if st.button("📲 出走表＋過去成績＋ウマピア騎手を一括取得"
         meta['jockey_public_errors']=len(jockey_report.get('errors') or [])
         # 直接取得前のデータを日付変更で参照しないよう、予想と一緒に復元・保存。
         st.session_state["mobile_scrape_meta"] = meta
-        # 取得結果は今までセッションだけだったが、全レース・全履歴もGitHubに永続化する。
+        # 出走表・全過去走をDrive DBへ永続化する。
         try:
-            persistent_path = mobile_save_github()
+            persistent_path = mobile_save_drive_db()
             st.session_state["mobile_persist_status"] = "全レース・過去走・騎手履歴をDrive DBに保存しました: " + persistent_path
         except Exception as save_exc:
             st.session_state["mobile_persist_status"] = (
@@ -13407,8 +13353,9 @@ if st.button("📲 出走表＋過去成績＋ウマピア騎手を一括取得"
                 "ブラウザを閉じると復元できない可能性があります: " + str(save_exc)
             )
         st.session_state["mobile_fetch_message"] = (
-            f"出走表取得：ダート{len(races)}レース・{len(entries)}頭・"
-            f"発走前履歴{len(histories)}件。"
+            f"出走表取得：ダート{len(races)}レース・{len(entries)}頭。"
+            f"過去走はDrive DBから{meta.get('history_db_horses', 0)}頭・{meta.get('history_db_runs', 0)}走を使用し、"
+            f"DB未収録{meta.get('history_online_horses', 0)}頭のみnetkeibaから補完（発走前履歴{len(histories)}件）。"
             f"新馬（履歴対象外）{meta.get('debut_horses', 0)}頭・"
             f"履歴取得失敗{meta.get('history_errors', 0)}頭。ダート馬場確認{meta['going_confirmed_races']}レース。"
             f" 騎手名{meta['jockey_now_present']}/{meta['jockey_now_total']}頭、"
@@ -13421,7 +13368,7 @@ if st.button("📲 出走表＋過去成績＋ウマピア騎手を一括取得"
     except Exception as exc:
         st.error(f"直接取得に失敗しました：{type(exc).__name__}: {exc}")
         st.info("netkeibaのアクセス制限・HTML変更・ネットワーク障害の可能性があります。" 
-                "既存のDrive読み込みは引き続き利用できます。")
+                "Drive DBの認証・容量・アクセス権、またはnetkeibaの通信状況を確認してください。Excelファイルは読み込みません。")
 
 if st.session_state.get("mobile_persist_status"):
     message = st.session_state["mobile_persist_status"]
@@ -13442,9 +13389,9 @@ with st.expander("🏇 ウマピア｜騎手タイプの照合・再取得", exp
                 report=jm_public_enrich(public_races,available_races[public_rid].get('race_date'),
                                         selected_rid=None,force_refresh=True)
                 try:
-                    mobile_save_github()
+                    mobile_save_drive_db()
                 except Exception as exc:
-                    report.setdefault('errors',[]).append('GitHub保存未完了: '+str(exc)[:160])
+                    report.setdefault('errors',[]).append('Drive DB保存未完了: '+str(exc)[:160])
                 st.rerun()
             except Exception as exc:
                 st.error('ウマピアの照合に失敗: '+str(exc)[:200])
@@ -13468,7 +13415,7 @@ with st.expander("🏇 騎手取得・分析の診断／不足分の再取得", 
     entries=st.session_state.get('mobile_entries') or []
     histories=st.session_state.get('mobile_histories') or []
     if not saved_races:
-        st.info('騎手の自動取得と乗り替わり判定には、上のスマホ直接取得で出走表・過去走を取得してください。Google DriveのExcelに騎手列がなければ補完できません。')
+        st.info('騎手の自動取得と乗り替わり判定には、上の取得欄で出走表を取得してください。騎手情報がDBにない場合は出走表から補完します。')
     else:
         current=sum(bool(_jm_rider_name(r.get('騎手'))) for r in entries)
         past=sum(bool(_jm_rider_name(r.get('騎手'))) for r in histories)
@@ -13539,10 +13486,10 @@ with st.expander("🏇 騎手取得・分析の診断／不足分の再取得", 
                     if errors:
                         st.session_state['jockey_refresh_log']=errors
                     try:
-                        mobile_save_github()
-                        st.session_state['jockey_refresh_saved']='騎手補完情報をGitHubに保存しました。'
+                        mobile_save_drive_db()
+                        st.session_state['jockey_refresh_saved']='騎手補完情報をDrive DBに保存しました。'
                     except Exception as ex:
-                        st.session_state['jockey_refresh_saved']='騎手補完は画面内に保持。GitHub保存失敗: '+str(ex)
+                        st.session_state['jockey_refresh_saved']='騎手補完は画面内に保持。Drive DB保存失敗: '+str(ex)
                     st.session_state['jockey_refresh_stats']=stats
                     st.rerun()
                 except Exception as ex:
@@ -13565,13 +13512,13 @@ with st.expander("📥 手元に保存した完全データJSONから復元"):
         except Exception as exc:
             st.error(f"バックアップの解析に失敗: {type(exc).__name__}: {exc}")
 
-with st.expander("📂 過去に直接取得した日付をGitHubから復元"):
+with st.expander("📂 Drive DBから過去の取得データを復元"):
     manual_restore_date = st.date_input("復元する開催日", value=mobile_selected_date, key="mobile_restore_date")
     if st.button("この日付の直接取得データを復元", key="restore_mobile_by_date"):
         try:
-            restored = mobile_read_github(manual_restore_date)
+            restored = mobile_read_drive_db(manual_restore_date)
             if restored is None:
-                st.warning("この開催日の保存データはGitHubにありません。")
+                st.warning("この開催日の保存データはDrive DBにありません。")
             else:
                 mobile_apply_restored_state(restored)
                 st.rerun()
