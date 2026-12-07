@@ -1,0 +1,42 @@
+# JRAダートAI
+
+開催日を選び、出走表を取得します。馬の過去走・コース条件・実斤量差・騎手の上振れ下振れ実績を一つの学習モデルに入力し、指数上位4頭の3連複BOXを各100円で表示します。新馬・未勝利も研究用に表示します。点数は順位用です。
+
+## 配置と起動
+
+配布ZIPの階層を保って配置します。Streamlit Cloud の起動ファイルは `app.py` です。
+
+| ファイル | 役割 |
+| --- | --- |
+| `app.py` | スマートフォン向けの予想・結果・長期成績 |
+| `integrated_index.py` | 統合指数を計算 |
+| `race_services.py` | 出走表・実斤量・馬場・オッズ・結果を取得 |
+| `drive_db_store.py` | Drive SQLiteの読み書きと照合 |
+| `models/integrated_2026.sqlite` | 2026年用の学習済み係数と2026-11-30までの指数計算用履歴 |
+| `research/time_index/rebuild_speed_index.py` | 特徴量の共通実装とモデル出力 |
+| `requirements.txt` | 実行依存関係 |
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m streamlit run app.py
+```
+
+## Driveへの接続
+
+Streamlit Cloud の App settings → Secrets に、サービスアカウント鍵のJSON全体を `GOOGLE_SERVICE_ACCOUNT_JSON` として登録します。鍵を発行したプロジェクトで Google Drive API を有効にし、既存の同じサービスアカウントへ、競走DBを編集者、騎手DBを閲覧者以上で共有します。ローカルの設定先は `.streamlit/secrets.toml` です。
+
+- 競走DB `JRA_dirt_drive.db` に開催データ・発走前の確定予想・結果を保存します。同じDriveファイルIDへ更新を反映します。
+- 騎手DB `JRA_JOCKEY_NEW.db` は騎手IDと氏名の照合に読みます。指数に使う騎手履歴はモデル生成時のデータです。
+- 一時ディスクは競走DB約2個分と騎手DB分の空きを確保します。一時コピーの更新を完了し、Driveから返った照合値を確認します。複数のCloudインスタンスからの同時書き込みは避けてください。
+
+## 運用
+
+取得中にDrive保存が失敗した場合は、画面を閉じる前に「出走表・過去成績を取得」を押すと、取得済みの開催データを再保存します。「発走前の4頭BOXを確定保存」で予想が固定され、結果取得後に的中率・回収率・損益へ反映されます。取得した時点の3連複オッズ表と時刻は確定予想に付けて保存します。1番人気がBOX内で4.0倍未満の場合の400円1点購入は、その記録を使って後日比較できます。購入直前のオッズが必要な場合は、記録の取得時刻と購入時刻を照合してください。
+
+モデルには発走日より前の履歴だけを使用します。2026-11-30より新しい履歴や翌年のモデルは、研究環境で公式PDFとDBを更新してから再生成してください。
+
+```powershell
+.\.venv\Scripts\python.exe research\time_index\rebuild_speed_index.py --years 2020 2021 2022 2023 2024 2025 2026 --export-live models/integrated_2026.sqlite --progress
+```
+
+研究側はローカルの公式PDFと照合済みSQLiteを入力にします。Streamlitで運用する際のDBはDriveです。
