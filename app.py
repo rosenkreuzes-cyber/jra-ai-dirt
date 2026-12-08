@@ -1,7 +1,9 @@
 """Streamlit entry point for the integrated dirt speed and rider index."""
 import datetime as dt
 import itertools
+import math
 
+import pandas as pd
 import streamlit as st
 
 import drive_db_store as store
@@ -69,6 +71,23 @@ def save_cards(cards):
     st.success(f"Driveへ保存しました（{len(cards)}レース）")
 
 
+def show_race_result(card, result):
+    names = {entry["馬番"]: entry["馬名"] for entry in card["entries"]}
+    for place, horse_no in enumerate(result["top3"], 1):
+        st.write(f"{place}着　{horse_no}番　{names.get(horse_no, '馬名未確認')}")
+    st.write(f"3連複払戻（100円あたり）　**{result['trio_payout_100yen']:,}円**")
+
+
+def ranking_table(ranking, top3):
+    table = pd.DataFrame([{"馬番": r["horse_no"], "馬名": r["name"],
+                           "指数": round(100 + 50 * math.tanh(r["score"] / 2), 2),
+                           "騎手": r["jockey"], "斤量": r["weight"], "馬の根拠走数": r["horse_runs"],
+                           "騎手の根拠騎乗数": r["rider_rides"]} for r in ranking])
+    return table.style.apply(
+        lambda row: ["background-color: #14532d; color: #dcfce7"] * len(row)
+        if row["馬番"] in top3 else [""] * len(row), axis=1)
+
+
 def recover_saved_going(cards):
     checked = now()
     updated = 0
@@ -130,9 +149,34 @@ if cards:
     except Exception as exc:
         st.error(f"騎手DBを読めません。{exc}")
         registry=None
+    race_list = st.container()
+    prediction_controls = st.container()
+
+    def save_results():
+        results = []
+        for card in cards:
+            race = dict(card, race_date=day)
+            key = races.race_key(day, race)
+            try:
+                record = races.result_get_public(key, card, [race])
+                results.append(dict(record, race_id=card["netkeiba_race_id"], race_date=day_key))
+            except Exception as exc:
+                st.warning(f"{card['race_name']}　{exc}")
+        if results:
+            count = store.write_records("integrated_results", results, overwrite=False)
+            st.success(f"Driveに結果を新規保存しました（{count}件）")
+
+    action("当日の全ダートレース結果を一括取得", save_results)
+    try:
+        saved_results = {key: result for key, result in store.read_records("integrated_results").items()
+                         if result.get("race_date") == day_key}
+    except Exception as exc:
+        st.warning(f"Driveから確定結果を読み込めませんでした。{exc}")
+        saved_results = {}
     predictions=[]
     for c in sorted(cards,key=lambda x:(any(v in x["race_title"] for v in ("新馬","未勝利")),x["course"],x["race_no"])):
-        with st.expander(c["race_name"]):
+        with race_list.expander(c["race_name"]):
+            result = saved_results.get(c["netkeiba_race_id"])
             try:
                 if registry is None:
                     raise ValueError("騎手DBの接続を確認してください")
@@ -144,10 +188,11 @@ if cards:
                 if timing == "発走時刻以降・事後参考":
                     label += "（事後参考）"
                 st.write(label+"　"+"・".join(map(str,four)))
-                st.caption(f"{c['target_going']} ｜ 履歴収録 {through} まで ｜ 点数は順位用")
-                st.dataframe([{"馬番":r["horse_no"],"馬名":r["name"],"指数":round(r["score"],4),
-                               "騎手":r["jockey"],"斤量":r["weight"],"馬の根拠走数":r["horse_runs"],
-                               "騎手の根拠騎乗数":r["rider_rides"]} for r in ranking],hide_index=True)
+                if result:
+                    show_race_result(c, result)
+                st.caption(f"{c['target_going']} ｜ 履歴収録 {through} まで ｜ 指数は100基準の順位用スコア")
+                st.dataframe(ranking_table(ranking, set(result["top3"]) if result else set()),
+                             hide_index=True, column_config={"指数": st.column_config.NumberColumn(format="%.2f")})
                 if timing =="発走前取得":
                     market=c.get("market")
                     predictions.append(dict(race_id=c["netkeiba_race_id"],race_date=day_key,model=VERSION,
@@ -157,6 +202,8 @@ if cards:
                         saved_at=now().isoformat(),market=market if market and market["timing"]=="発走前取得" else None))
             except Exception as exc:
                 st.warning(f"採点保留　{exc}")
+                if result:
+                    show_race_result(c, result)
     def lock_predictions():
         confirmed = now()
         still_open = {c["netkeiba_race_id"] for c in cards
@@ -165,21 +212,8 @@ if cards:
         count=store.write_records("integrated_predictions",pending,overwrite=False)
         st.success(f"Driveに発走前予想を新規保存しました（{count}件）")
     if predictions:
-        action("発走前の4頭BOXを確定保存",lock_predictions)
-    def save_results():
-        results=[]
-        for card in cards:
-            race=dict(card,race_date=day)
-            key=races.race_key(day,race)
-            try:
-                record=races.result_get_public(key,card,[race])
-                results.append(dict(record,race_id=card["netkeiba_race_id"],race_date=day_key))
-            except Exception as exc:
-                st.warning(f"{card['race_name']}　{exc}")
-        if results:
-            count=store.write_records("integrated_results",results,overwrite=False)
-            st.success(f"Driveに結果を新規保存しました（{count}件）")
-    action("当日の全ダートレース結果を一括取得",save_results)
+        with prediction_controls:
+            action("発走前の4頭BOXを確定保存",lock_predictions)
 
 
 def show_totals():
