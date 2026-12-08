@@ -120,6 +120,59 @@ def received_payout(prediction, result):
     return 0
 
 
+def refresh_race_odds(card, snapshots):
+    rid = races.trio_race_id(dict(card, race_date=day))
+    if not rid or card.get("horse_numbers_unverified"):
+        st.warning("レースIDと馬番を確認できる出走表が必要です")
+        return
+    current = snapshots.setdefault(rid, {})
+    valid_numbers = {entry["馬番"] for entry in card["entries"]}
+    for key, label, fetch in (("win", "単勝", races.win_fetch_race),
+                              ("trio", "3連複", races.trio_fetch_race)):
+        try:
+            values, provider = fetch(rid)
+            numbers = {number for combo in values for number in (combo if isinstance(combo, tuple) else [combo])}
+            if not numbers or not numbers <= valid_numbers:
+                raise ValueError("オッズの馬番が出走表と一致しません")
+            stamp = now()
+            current[key] = dict(observed=stamp.isoformat(), provider=provider,
+                                timing=races.trio_snapshot_kind(dict(card, race_date=day), stamp),
+                                combinations={"-".join(map(str, combo)) if isinstance(combo, tuple) else str(combo): value
+                                              for combo, value in values.items()})
+        except Exception as exc:
+            st.warning(f"{label}の更新に失敗しました。{exc}")
+
+
+def show_race_odds(card, bets, trio, win):
+    combinations = (trio or {}).get("combinations", {})
+    buy_lines = []
+    for combo in bets:
+        key = "-".join(map(str, sorted(combo)))
+        odds = combinations.get(key, {}).get("odds")
+        buy_lines.append(f"{key}（{odds:g}倍）" if odds is not None else f"{key}（未取得）")
+    st.write("**買い目の3連複オッズ**　" + " ／ ".join(buy_lines))
+    if trio and trio.get("observed"):
+        st.caption(f"3連複取得 {trio['observed'][11:19]} JST ｜ {trio['timing']}")
+    win_values = (win or {}).get("combinations", {})
+    popular = []
+    for entry in card["entries"]:
+        if not entry["active"]:
+            continue
+        number = entry["馬番"]
+        item = win_values.get(str(number), {}) if win else {
+            "popularity": entry.get("人気"), "odds": entry.get("オッズ")}
+        if item.get("popularity") is not None:
+            popular.append((item["popularity"], number, entry["馬名"], item.get("odds")))
+    st.write("**単勝人気順**")
+    if popular:
+        st.write(" ／ ".join(f"{rank}人気 {number}番 {name}" + (f"（{odds:g}倍）" if odds is not None else "")
+                            for rank, number, name, odds in sorted(popular)))
+        if win:
+            st.caption(f"単勝取得 {win['observed'][11:19]} JST ｜ {win['timing']}")
+    else:
+        st.caption("単勝人気は未取得です")
+
+
 def ranking_table(ranking, top3):
     table = pd.DataFrame([{"馬番": r["horse_no"], "馬名": r["name"],
                            "指数": round(100 + 50 * math.tanh(r["score"] / 2), 2),
@@ -222,10 +275,20 @@ if cards:
         st.warning(f"Driveから確定予想を読み込めませんでした。{exc}")
         saved_predictions = {}
     predictions=[]
-    for c in sorted(cards,key=lambda x:(any(v in x["race_title"] for v in ("新馬","未勝利")),x["course"],x["race_no"])):
-        with race_list.expander(c["race_name"]):
-            result = saved_results.get(c["netkeiba_race_id"])
-            saved = saved_predictions.get(c["netkeiba_race_id"])
+    odds_snapshots = st.session_state.setdefault(f"race_odds:{day_key}", {})
+    ordered = [(races.race_post_time(card), card) for card in cards]
+    ordered.sort(key=lambda item: (item[0] or dt.time.max, item[1]["course"], item[1]["race_no"]))
+    for post_time, c in ordered:
+        start_label = post_time.strftime("%H:%M") if post_time is not None else "発走時刻未確認"
+        with race_list.expander(f"{start_label}　{c['race_name']}"):
+            rid = c["netkeiba_race_id"]
+            result = saved_results.get(rid)
+            saved = saved_predictions.get(rid)
+            if st.button("このレースの単勝・3連複オッズを更新", key=f"refresh_odds:{rid}"):
+                refresh_race_odds(c, odds_snapshots)
+            latest = odds_snapshots.get(rid, {})
+            trio = latest.get("trio", c.get("market"))
+            win = latest.get("win")
             try:
                 if registry is None:
                     raise ValueError("騎手DBの接続を確認してください")
@@ -233,7 +296,7 @@ if cards:
                 four=[r["horse_no"] for r in ranking[:4]]
                 eligible=not any(v in c["race_title"] for v in ("新馬","未勝利","メイクデビュー"))
                 timing = races.trio_snapshot_kind(dict(c, race_date=day), now())
-                market = c.get("market") if timing == "発走前取得" else None
+                market = trio if timing == "発走前取得" else None
                 bets, unit = trio_wager(four, market if eligible else None)
                 if saved and saved.get("eligible", True):
                     chosen = saved.get("bets") or list(itertools.combinations(sorted(saved["top4"]), 3))
@@ -252,6 +315,7 @@ if cards:
                     if timing == "発走時刻以降・事後参考":
                         label += "（事後参考）"
                     st.write(label+"　"+"・".join(map(str,four)))
+                show_race_odds(c, chosen if saved and saved.get("eligible", True) else bets, trio, win)
                 if result:
                     show_race_result(c, result)
                     if saved and saved.get("eligible", True):
@@ -265,7 +329,8 @@ if cards:
                         top4=four,bets=bets,ranking=ranking,
                         going=c["target_going"],history_through=through,stake=400 if eligible else 0,
                         bet_unit=unit if eligible else 0, eligible=eligible,
-                        saved_at=now().isoformat(),market=market if market and market["timing"]=="発走前取得" else None))
+                        saved_at=now().isoformat(),market=market if market and market["timing"]=="発走前取得" else None,
+                        win_market=win if win and win["timing"]=="発走前取得" else None))
             except Exception as exc:
                 st.warning(f"採点保留　{exc}")
                 if result:

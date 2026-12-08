@@ -1065,18 +1065,18 @@ def trio_parse_payload(payload):
     return data, block.get("official_datetime", "")
 
 
-def trio_fetch_race(rid):
+def _fetch_odds_payload(rid, bet_type):
     if not re.fullmatch(r"20\d{10}", str(rid)):
         raise ValueError("レースID形式が不正です")
     params = urllib.parse.urlencode({
-        "pid":"api_get_jra_odds", "race_id":rid, "type":"7", "action":"init",
+        "pid":"api_get_jra_odds", "race_id":rid, "type":bet_type, "action":"init",
         "sort":"odds", "compress":"0", "output":"json"
     })
     url = "https://race.netkeiba.com/api/api_get_jra_odds.html?" + params
     req = urllib.request.Request(url, headers={
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
         "Accept":"application/json, text/javascript, */*",
-        "Referer": f"https://race.netkeiba.com/odds/index.html?race_id={rid}&type=b7",
+        "Referer": f"https://race.netkeiba.com/odds/index.html?race_id={rid}&type=b{bet_type}",
     })
     with urllib.request.urlopen(req, timeout=12) as response:
         raw = response.read(3 * 1024 * 1024)
@@ -1091,7 +1091,45 @@ def trio_fetch_race(rid):
         payload = json.loads(content)
     except (json.JSONDecodeError, ValueError):
         raise ValueError("JSONではない応答です。アクセス制限や仕様変更の可能性があります")
-    return trio_parse_payload(payload)
+    return payload
+
+
+def trio_fetch_race(rid):
+    return trio_parse_payload(_fetch_odds_payload(rid, "7"))
+
+
+def win_fetch_race(rid):
+    payload = _fetch_odds_payload(rid, "1")
+    if not isinstance(payload, dict) or str(payload.get("status", "")).lower() in ("ng", "error", "fail"):
+        raise ValueError("単勝オッズの取得に失敗しました")
+    block = payload.get("data")
+    groups = block.get("odds") if isinstance(block, dict) else None
+    group = groups.get("1") if isinstance(groups, dict) else None
+    result = {}
+    for raw_number, item in (group.items() if isinstance(group, dict) else ()):
+        number = mobile_number(raw_number)
+        if number is None or not isinstance(item, (list, tuple)) or not item:
+            continue
+        try:
+            odds = float(item[0])
+        except (ValueError, TypeError):
+            continue
+        if 0 < odds <= 100000:
+            popularity = mobile_number(item[2]) if len(item) > 2 else None
+            result[number] = {"odds": odds, "popularity": popularity}
+    if not result:
+        raise ValueError("有効な単勝オッズがありません（発売前・提供停止の可能性）")
+    return result, block.get("official_datetime", "")
+
+
+def race_post_time(race):
+    m = re.search(r"発走時刻\s*[:：]\s*(\d{1,2})時\s*(\d{1,2})分", str(race.get("heading_raw", "")))
+    if not m:
+        return None
+    hour, minute = int(m.group(1)), int(m.group(2))
+    if hour > 23 or minute > 59:
+        return None
+    return datetime.time(hour, minute)
 
 
 def trio_snapshot_kind(race, fetched_at):
@@ -1099,13 +1137,10 @@ def trio_snapshot_kind(race, fetched_at):
     d = race.get("race_date")
     if not isinstance(d, datetime.date):
         return "開催日不明・検証対象外"
-    m = re.search(r"発走時刻\s*[:：]\s*(\d{1,2})時\s*(\d{1,2})分", str(race.get("heading_raw", "")))
-    if not m:
+    post_time = race_post_time(race)
+    if post_time is None:
         return "発走時刻不明・参考"
-    hour, minute = int(m.group(1)), int(m.group(2))
-    if hour > 23 or minute > 59:
-        return "発走時刻不明・参考"
-    start = datetime.datetime.combine(d, datetime.time(hour, minute), tzinfo=TRIO_JST)
+    start = datetime.datetime.combine(d, post_time, tzinfo=TRIO_JST)
     return "発走前取得" if fetched_at < start else "発走時刻以降・事後参考"
 
 
