@@ -2,6 +2,7 @@
 import datetime as dt
 import itertools
 import math
+from functools import cache
 
 import pandas as pd
 import streamlit as st
@@ -18,8 +19,17 @@ day = st.date_input("開催日", value=now().date())
 day_key = day.isoformat()
 
 
+@cache
+def load_jockey_registry():
+    return store.jockey_registry()
+
+
 def fetch_cards():
     cards, errors = [], []
+    try:
+        registry = load_jockey_registry()
+    except Exception:
+        registry = {}
     with races.mobile_browser_session() as session:
         ids, log = races.mobile_discover_race_ids(day,session,1,12)
         if not ids:
@@ -35,7 +45,19 @@ def fetch_cards():
                     continue
                 race.update(entries=entries,race_date=day_key)
                 if diagnosis:
-                    errors.append(rid+" "+diagnosis)
+                    problems = diagnosis.split("; ")
+                    for entry in entries:
+                        jid = entry.get("jockey_id")
+                        source = entry.get("騎手取得元")
+                        if not jid or source != f"騎手ID{jid}の氏名検証不可" or not registry.get(jid):
+                            continue
+                        problem = f"騎手名未取得:{entry['馬番']}番 {entry['馬名']}（{source}）"
+                        if problem in problems:
+                            problems.remove(problem)
+                        entry.update(騎手=registry[jid], 騎手取得元=f"騎手DBのID照合({jid})")
+                    race["jockey_missing_horses"] = [entry["馬名"] for entry in entries if not entry.get("騎手")]
+                    if problems:
+                        errors.append(rid+" "+"; ".join(problems))
                 try:
                     market,source_time = races.trio_fetch_race(rid)
                     stamp=now()
@@ -145,7 +167,7 @@ if cards:
             st.info("更新・補完できる馬場情報はありませんでした")
     action("当日のダート馬場を取得・反映",update_going)
     try:
-        registry=store.jockey_registry()
+        registry=load_jockey_registry()
     except Exception as exc:
         st.error(f"騎手DBを読めません。{exc}")
         registry=None
