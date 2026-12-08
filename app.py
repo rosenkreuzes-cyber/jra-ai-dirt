@@ -13,7 +13,7 @@ from integrated_index import VERSION, score
 
 st.set_page_config(page_title="JRAダートAI", page_icon="🏇", layout="centered")
 st.title("JRAダートAI")
-st.caption(VERSION + " ｜ 3連複4頭BOX・各100円")
+st.caption(VERSION + " ｜ 3連複・各レース400円")
 now = lambda: dt.datetime.now(races.TRIO_JST)
 day = st.date_input("開催日", value=now().date())
 day_key = day.isoformat()
@@ -98,6 +98,26 @@ def show_race_result(card, result):
     for place, horse_no in enumerate(result["top3"], 1):
         st.write(f"{place}着　{horse_no}番　{names.get(horse_no, '馬名未確認')}")
     st.write(f"3連複払戻（100円あたり）　**{result['trio_payout_100yen']:,}円**")
+
+
+def trio_wager(top4, market):
+    trio = tuple(sorted(top4[:3]))
+    key = "-".join(map(str, trio))
+    combinations = market.get("combinations", {}) if market and market.get("timing") == "発走前取得" else {}
+    favorites = [combo for combo, odds in combinations.items() if odds.get("popularity") == 1]
+    if favorites == [key] and 0 < combinations[key]["odds"] < 4.0:
+        return [trio], 400
+    return list(itertools.combinations(sorted(top4), 3)), 100
+
+
+def received_payout(prediction, result):
+    winning_combo = tuple(sorted(result["top3"]))
+    tickets = prediction.get("bets")
+    if tickets is None:
+        tickets = itertools.combinations(sorted(prediction["top4"]), 3)
+    if any(tuple(sorted(ticket)) == winning_combo for ticket in tickets):
+        return result["trio_payout_100yen"] * prediction.get("bet_unit", 100) // 100
+    return 0
 
 
 def ranking_table(ranking, top3):
@@ -195,10 +215,17 @@ if cards:
     except Exception as exc:
         st.warning(f"Driveから確定結果を読み込めませんでした。{exc}")
         saved_results = {}
+    try:
+        saved_predictions = {key: prediction for key, prediction in store.read_records("integrated_predictions").items()
+                             if prediction.get("race_date") == day_key}
+    except Exception as exc:
+        st.warning(f"Driveから確定予想を読み込めませんでした。{exc}")
+        saved_predictions = {}
     predictions=[]
     for c in sorted(cards,key=lambda x:(any(v in x["race_title"] for v in ("新馬","未勝利")),x["course"],x["race_no"])):
         with race_list.expander(c["race_name"]):
             result = saved_results.get(c["netkeiba_race_id"])
+            saved = saved_predictions.get(c["netkeiba_race_id"])
             try:
                 if registry is None:
                     raise ValueError("騎手DBの接続を確認してください")
@@ -206,21 +233,38 @@ if cards:
                 four=[r["horse_no"] for r in ranking[:4]]
                 eligible=not any(v in c["race_title"] for v in ("新馬","未勝利","メイクデビュー"))
                 timing = races.trio_snapshot_kind(dict(c, race_date=day), now())
-                label = "4頭BOX" if eligible else "研究対象"
-                if timing == "発走時刻以降・事後参考":
-                    label += "（事後参考）"
-                st.write(label+"　"+"・".join(map(str,four)))
+                market = c.get("market") if timing == "発走前取得" else None
+                bets, unit = trio_wager(four, market if eligible else None)
+                if saved and saved.get("eligible", True):
+                    chosen = saved.get("bets") or list(itertools.combinations(sorted(saved["top4"]), 3))
+                    if saved.get("bet_unit") == 400 and len(chosen) == 1:
+                        st.write("確定買い目　3連複1点・400円　" + "－".join(map(str, chosen[0])))
+                        st.caption("確定時の指数上位4頭　" + "・".join(map(str, saved["top4"])))
+                    else:
+                        st.write("確定買い目　4頭BOX・各100円　" + "・".join(map(str, saved["top4"])))
+                elif eligible and unit == 400:
+                    st.write("3連複1点・400円　" + "－".join(map(str, bets[0])))
+                    odds = market["combinations"]["-".join(map(str, bets[0]))]["odds"]
+                    st.caption(f"取得時の3連複1番人気・{odds:g}倍")
+                    st.caption("指数上位4頭　" + "・".join(map(str, four)))
+                else:
+                    label = "4頭BOX" if eligible else "研究対象"
+                    if timing == "発走時刻以降・事後参考":
+                        label += "（事後参考）"
+                    st.write(label+"　"+"・".join(map(str,four)))
                 if result:
                     show_race_result(c, result)
+                    if saved and saved.get("eligible", True):
+                        paid = received_payout(saved, result)
+                        st.write(f"確定買い目の払戻　**{paid:,}円**")
                 st.caption(f"{c['target_going']} ｜ 履歴収録 {through} まで ｜ 指数は100基準の順位用スコア")
                 st.dataframe(ranking_table(ranking, set(result["top3"]) if result else set()),
                              hide_index=True, column_config={"指数": st.column_config.NumberColumn(format="%.2f")})
-                if timing =="発走前取得":
-                    market=c.get("market")
+                if timing == "発走前取得" and not saved:
                     predictions.append(dict(race_id=c["netkeiba_race_id"],race_date=day_key,model=VERSION,
-                        top4=four,bets=list(itertools.combinations(sorted(four),3)),ranking=ranking,
+                        top4=four,bets=bets,ranking=ranking,
                         going=c["target_going"],history_through=through,stake=400 if eligible else 0,
-                        bet_unit=100 if eligible else 0, eligible=eligible,
+                        bet_unit=unit if eligible else 0, eligible=eligible,
                         saved_at=now().isoformat(),market=market if market and market["timing"]=="発走前取得" else None))
             except Exception as exc:
                 st.warning(f"採点保留　{exc}")
@@ -235,7 +279,7 @@ if cards:
         st.success(f"Driveに発走前予想を新規保存しました（{count}件）")
     if predictions:
         with prediction_controls:
-            action("発走前の4頭BOXを確定保存",lock_predictions)
+            action("発走前の買い目を確定保存",lock_predictions)
 
 
 def show_totals():
@@ -245,8 +289,8 @@ def show_totals():
     if not ids:
         st.info("確定予想と結果がそろったレースは0件です")
         return
-    won=[results[k]["trio_payout_100yen"] if set(results[k]["top3"])<=set(pred[k]["top4"]) else 0 for k in ids]
-    stake=len(ids)*400
+    won = [received_payout(pred[k], results[k]) for k in ids]
+    stake = sum(pred[k].get("stake", 400) for k in ids)
     st.metric("的中率",f"{sum(bool(x) for x in won)/len(ids):.2%}")
     st.metric("回収率",f"{sum(won)/stake:.2%}")
     st.metric("損益",f"{sum(won)-stake:+,}円")

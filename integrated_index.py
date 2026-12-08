@@ -9,7 +9,7 @@ from pathlib import Path
 from research.time_index.rebuild_speed_index import compact, make_runner_features, predict_logistic
 
 MODEL_PATH = Path(__file__).resolve().parent / "models" / "integrated_2026.sqlite"
-VERSION = "統合指数2026・騎手価値追加＋実斤量差"
+VERSION = "統合指数2026・公式騎乗DB反映"
 
 
 def score(race, registry):
