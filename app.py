@@ -69,14 +69,32 @@ def save_cards(cards):
     st.success(f"Driveへ保存しました（{len(cards)}レース）")
 
 
+def recover_saved_going(cards):
+    checked = now()
+    updated = 0
+    with races.mobile_browser_session() as session:
+        for card in cards:
+            try:
+                updated += races.recover_past_going(card, day, checked, session)
+            except Exception as exc:
+                st.warning(f"{card['race_name']}の馬場を補完できませんでした。{exc}")
+    if updated:
+        save_cards(cards)
+        st.success(f"事後確認で馬場を補完しました（{updated}レース）")
+    return updated
+
+
 def acquire():
     if st.session_state.get(f"unsaved:{day_key}"):
-        save_cards(st.session_state[day_key])
+        cards = st.session_state[day_key]
+        if not recover_saved_going(cards):
+            save_cards(cards)
         return
     existing = store.read_records("integrated_days").get(day_key)
     if existing:
         st.session_state[day_key]=existing["cards"]
         st.success("Driveから開催データを復元しました")
+        recover_saved_going(existing["cards"])
     else:
         cards=fetch_cards()
         if cards:
@@ -90,11 +108,22 @@ cards=st.session_state.get(day_key,[])
 if cards:
     def update_going():
         local=[dict(c,race_date=day) for c in cards]
+        for card in local:
+            observed = card.get("going_observed_at")
+            if isinstance(observed, str):
+                card["going_observed_at"] = dt.datetime.fromisoformat(observed)
         result=races.going_update_races(local,True)
+        local = [dict(c, race_date=day_key) for c in local]
+        for card in local:
+            observed = card.get("going_observed_at")
+            if isinstance(observed, dt.datetime):
+                card["going_observed_at"] = observed.isoformat()
+        if recover_saved_going(local):
+            return
         if result["refreshed"]:
-            save_cards([dict(c,race_date=day_key) for c in local])
+            save_cards(local)
         else:
-            st.info("当日・発走前の馬場更新は0件でした")
+            st.info("更新・補完できる馬場情報はありませんでした")
     action("当日のダート馬場を取得・反映",update_going)
     try:
         registry=store.jockey_registry()
@@ -110,12 +139,16 @@ if cards:
                 ranking,through=score(c,registry)
                 four=[r["horse_no"] for r in ranking[:4]]
                 eligible=not any(v in c["race_title"] for v in ("新馬","未勝利","メイクデビュー"))
-                st.write(("4頭BOX" if eligible else "研究対象")+"　"+"・".join(map(str,four)))
+                timing = races.trio_snapshot_kind(dict(c, race_date=day), now())
+                label = "4頭BOX" if eligible else "研究対象"
+                if timing == "発走時刻以降・事後参考":
+                    label += "（事後参考）"
+                st.write(label+"　"+"・".join(map(str,four)))
                 st.caption(f"{c['target_going']} ｜ 履歴収録 {through} まで ｜ 点数は順位用")
                 st.dataframe([{"馬番":r["horse_no"],"馬名":r["name"],"指数":round(r["score"],4),
                                "騎手":r["jockey"],"斤量":r["weight"],"馬の根拠走数":r["horse_runs"],
                                "騎手の根拠騎乗数":r["rider_rides"]} for r in ranking],hide_index=True)
-                if races.trio_snapshot_kind(dict(c,race_date=day),now())=="発走前取得":
+                if timing =="発走前取得":
                     market=c.get("market")
                     predictions.append(dict(race_id=c["netkeiba_race_id"],race_date=day_key,model=VERSION,
                         top4=four,bets=list(itertools.combinations(sorted(four),3)),ranking=ranking,

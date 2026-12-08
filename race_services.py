@@ -530,7 +530,31 @@ def going_netkeiba_card(soup):
         return None
     found={going_normalize(v) for v in re.findall(
         r"(?:ダート(?:馬場(?:状態)?)?|馬場(?:状態)?)[ \t:：]*"+GOING_TOKEN,text)}
+    for field in text.split("/"):
+        # 新しい表示では、ダート馬場が項目名なしの「/ 稍 /」で掲載される。
+        label = going_normalize(field)
+        if label:
+            found.add(label)
     return found.pop() if len(found)==1 else None
+
+
+def recover_past_going(race, day, checked, session):
+    """既存の出馬表の欠損馬場を、発走後の同一レースの出馬表で補う。"""
+    dated_race = dict(race, race_date=day)
+    rid = trio_race_id(dated_race)
+    if (not rid or race.get("target_going") or not race.get("is_dirt_race")
+            or trio_snapshot_kind(dated_race, checked) != "発走時刻以降・事後参考"):
+        return False
+    url = f"https://race.netkeiba.com/race/shutuba.html?race_id={rid}"
+    soup = mobile_get_soup(url, session=session, tries=1)
+    mobile_validate_race_page(soup, rid, day)
+    surface, distance, _ = mobile_race_surface(soup)
+    label = going_netkeiba_card(soup)
+    if surface != "ダート" or distance != race.get("target_distance") or not label:
+        return False
+    race.update(target_going=label, going_source="netkeiba 出馬表（事後確認）",
+                going_source_url=url, going_checked_at=checked.isoformat(timespec="seconds"))
+    return True
 
 
 def going_netkeiba_track(soup, day, checked):

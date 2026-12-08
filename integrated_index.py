@@ -14,8 +14,13 @@ VERSION = "統合指数2026・騎手価値追加＋実斤量差"
 
 def score(race, registry):
     day = str(race["race_date"])
-    if not race["target_going"] or not race["target_distance"] or race["horse_numbers_unverified"]:
-        raise ValueError("馬場・距離・馬番の確認が必要です")
+    unconfirmed = [label for label, missing in (
+        ("馬場", not race.get("target_going")),
+        ("距離", not race.get("target_distance")),
+        ("馬番", race.get("horse_numbers_unverified")),
+    ) if missing]
+    if unconfirmed:
+        raise ValueError("未確認：" + "・".join(unconfirmed))
     entries = [e for e in race["entries"] if e["active"]]
     if len(entries) < 4 or len({e["馬番"] for e in entries}) != len(entries):
         raise ValueError("4頭BOXに必要な出走馬を確認できません")
