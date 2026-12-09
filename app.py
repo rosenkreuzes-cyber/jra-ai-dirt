@@ -10,6 +10,7 @@ import streamlit as st
 import drive_db_store as store
 import race_services as races
 from integrated_index import VERSION, score
+from wager_policy import trio_wager, wager_exclusion_reasons
 
 st.set_page_config(page_title="JRAダートAI", page_icon="🏇", layout="centered")
 st.title("JRAダートAI")
@@ -100,16 +101,6 @@ def show_race_result(card, result):
     st.write(f"3連複払戻（100円あたり）　**{result['trio_payout_100yen']:,}円**")
 
 
-def trio_wager(top4, market):
-    trio = tuple(sorted(top4[:3]))
-    key = "-".join(map(str, trio))
-    combinations = market.get("combinations", {}) if market and market.get("timing") == "発走前取得" else {}
-    favorites = [combo for combo, odds in combinations.items() if odds.get("popularity") == 1]
-    if favorites == [key] and 0 < combinations[key]["odds"] < 4.0:
-        return [trio], 400
-    return list(itertools.combinations(sorted(top4), 3)), 100
-
-
 def received_payout(prediction, result):
     winning_combo = tuple(sorted(result["top3"]))
     tickets = prediction.get("bets")
@@ -141,20 +132,6 @@ def refresh_race_odds(card, snapshots):
                                               for combo, value in values.items()})
         except Exception as exc:
             st.warning(f"{label}の更新に失敗しました。{exc}")
-
-
-def wager_exclusion_reasons(card):
-    count = sum(bool(entry["active"]) for entry in card["entries"])
-    reasons = []
-    if any(label in card["race_title"] for label in ("新馬", "未勝利", "メイクデビュー")):
-        reasons.append("新馬・未勝利")
-    if count <= 10 or count in (12, 13):
-        reasons.append(f"出走{count}頭")
-    if card.get("target_distance") == 1700:
-        reasons.append("ダート1700m")
-    if card["course"] == "新潟":
-        reasons.append("新潟")
-    return reasons
 
 
 def show_race_odds(card, bets, trio, win):
@@ -313,7 +290,6 @@ if cards:
         with race_list.expander(race_label):
             rid = c["netkeiba_race_id"]
             result = saved_results.get(rid)
-            saved = saved_predictions.get(rid)
             eligible = not exclusions
             if exclusions:
                 st.info("購入対象外　" + "・".join(exclusions))
@@ -321,6 +297,7 @@ if cards:
             start = dt.datetime.combine(day, post_time, tzinfo=races.TRIO_JST) if post_time is not None else None
             if start is None or automatic.get("scheduled_post") != start.isoformat():
                 automatic = {}
+            saved = saved_predictions.get(rid) or automatic.get("prediction")
             if automatic:
                 st.caption("発走10分前の単勝・3連複を自動取得済み")
             elif st.button("このレースの単勝・3連複オッズを更新", key=f"refresh_odds:{rid}"):
