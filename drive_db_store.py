@@ -16,8 +16,9 @@ from pathlib import Path
 from typing import Iterable
 from collections.abc import Mapping
 from functools import wraps
-from contextlib import closing
+from contextlib import closing, contextmanager
 from threading import RLock
+from urllib.parse import quote
 
 _LOCK = RLock()
 
@@ -36,17 +37,24 @@ UPLOAD = "https://www.googleapis.com/upload/drive/v3/files/"
 CHUNK = 8 * 1024 * 1024
 _CACHED_META = None
 _CACHED_PATH = None
+RECORD_KINDS = {"predictions", "results", "snapshots", "integrated_predictions",
+                "integrated_results", "integrated_days", "integrated_t10_odds"}
+
+
+def setting(name):
+    if name in os.environ:
+        return os.environ[name]
+    from streamlit.errors import StreamlitSecretNotFoundError
+    try:
+        return st.secrets.get(name)
+    except (FileNotFoundError, StreamlitSecretNotFoundError):
+        return None
 
 
 def _session():
     from google.oauth2 import service_account
     from google.auth.transport.requests import AuthorizedSession
-    from streamlit.errors import StreamlitSecretNotFoundError
-
-    try:
-        raw = st.secrets.get("GOOGLE_SERVICE_ACCOUNT_JSON")
-    except (FileNotFoundError, StreamlitSecretNotFoundError):
-        raw = None
+    raw = setting("GOOGLE_SERVICE_ACCOUNT_JSON")
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
@@ -54,9 +62,64 @@ def _session():
             raise RuntimeError("GOOGLE_SERVICE_ACCOUNT_JSON にサービスアカウントのJSON全体を設定してください") from None
     if not isinstance(raw, Mapping):
         raise RuntimeError("Streamlit Cloud Secrets に GOOGLE_SERVICE_ACCOUNT_JSON を設定してください")
-    creds = service_account.Credentials.from_service_account_info(
-        dict(raw), scopes=["https://www.googleapis.com/auth/drive"])
+    scopes = ["https://www.googleapis.com/auth/drive"]
+    if setting("ODDS_STAGING_BUCKET"):
+        scopes.append("https://www.googleapis.com/auth/devstorage.read_write")
+    creds = service_account.Credentials.from_service_account_info(dict(raw), scopes=scopes)
     return AuthorizedSession(creds)
+
+
+def _bucket_object(bucket, name):
+    return f"https://storage.googleapis.com/storage/v1/b/{quote(bucket, safe='')}/o/{quote(name, safe='')}"
+
+
+def _bucket_put(session, bucket, name, payload, **params):
+    response = session.post(f"https://storage.googleapis.com/upload/storage/v1/b/{quote(bucket, safe='')}/o",
+                            params=dict(uploadType="media", name=name, **params), json=payload, timeout=45)
+    return response
+
+
+@contextmanager
+def bucket_lock(session, bucket, name):
+    import time
+    for attempt in range(30):
+        response = _bucket_put(session, bucket, name, {"created": datetime.datetime.now(datetime.timezone.utc).isoformat()},
+                               ifGenerationMatch=0)
+        if response.status_code != 412:
+            response.raise_for_status()
+            break
+        time.sleep(2)
+    else:
+        raise RuntimeError("共有DBまたは収集処理が使用中です。時間をおいて再実行してください")
+    generation = response.json()["generation"]
+    try:
+        yield
+    finally:
+        release = session.delete(_bucket_object(bucket, name), params={"ifGenerationMatch": generation}, timeout=30)
+        release.raise_for_status()
+
+
+def load_t10_stage(session, bucket, race_date):
+    response = session.get(_bucket_object(bucket, f"t10/{race_date}.json"), params={"alt": "media"}, timeout=30)
+    if response.status_code == 404:
+        return {}
+    response.raise_for_status()
+    return response.json()
+
+
+def save_t10_stage(session, bucket, race_date, records):
+    _bucket_put(session, bucket, f"t10/{race_date}.json", records).raise_for_status()
+
+
+def shared_drive_writer(func):
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        bucket = setting("ODDS_STAGING_BUCKET")
+        if not bucket:
+            return func(*args, **kwargs)
+        with _session() as session, bucket_lock(session, bucket, "locks/jra-race-db"):
+            return func(*args, **kwargs)
+    return wrapped
 
 
 def _raise_for_drive_error(response):
@@ -210,15 +273,19 @@ def _path():
 
 
 @serialized
-def read_records(kind: str):
-    if kind not in {"predictions", "results", "snapshots", "integrated_predictions", "integrated_results", "integrated_days"}:
+def read_records(kind: str, race_date=None):
+    if kind not in RECORD_KINDS:
         raise ValueError("unsupported record kind")
     session = _session()
     path, _ = _ensure_local(session)
     con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
     try:
-        return {r[0]: json.loads(r[1]) for r in con.execute(
-            "SELECT race_id,payload_json FROM app_records WHERE kind=?", (kind,))}
+        sql = "SELECT race_id,payload_json FROM app_records WHERE kind=?"
+        args = (kind,)
+        if race_date is not None:
+            sql += " AND race_date=?"
+            args += (str(race_date),)
+        return {r[0]: json.loads(r[1]) for r in con.execute(sql, args)}
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc):
             return {}
@@ -282,8 +349,9 @@ def read_horse_histories(horse_ids: Iterable[str], target_date):
 
 
 @serialized
+@shared_drive_writer
 def write_records(kind: str, records: Iterable[dict], overwrite: bool = True):
-    if kind not in {"predictions", "results", "snapshots", "integrated_predictions", "integrated_results", "integrated_days"}:
+    if kind not in RECORD_KINDS:
         raise ValueError("unsupported record kind")
     global _CACHED_META, _CACHED_PATH
     records = list(records)
@@ -332,6 +400,7 @@ def write_records(kind: str, records: Iterable[dict], overwrite: bool = True):
 
 
 @serialized
+@shared_drive_writer
 def write_snapshots(races):
     session = _session()
     path, before = _ensure_local(session)

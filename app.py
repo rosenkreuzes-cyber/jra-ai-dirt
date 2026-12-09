@@ -276,6 +276,17 @@ if cards:
         saved_predictions = {}
     predictions=[]
     odds_snapshots = st.session_state.setdefault(f"race_odds:{day_key}", {})
+    automatic_odds = {}
+    bucket = store.setting("ODDS_STAGING_BUCKET")
+    if bucket:
+        try:
+            if day == now().date():
+                with store._session() as cloud_session:
+                    automatic_odds = store.load_t10_stage(cloud_session, bucket, day)
+            else:
+                automatic_odds = store.read_records("integrated_t10_odds", race_date=day_key)
+        except Exception as exc:
+            st.warning(f"自動取得オッズを読み込めませんでした。{exc}")
     ordered = [(races.race_post_time(card), card) for card in cards]
     ordered.sort(key=lambda item: (item[0] or dt.time.max, item[1]["course"], item[1]["race_no"]))
     for post_time, c in ordered:
@@ -284,11 +295,17 @@ if cards:
             rid = c["netkeiba_race_id"]
             result = saved_results.get(rid)
             saved = saved_predictions.get(rid)
-            if st.button("このレースの単勝・3連複オッズを更新", key=f"refresh_odds:{rid}"):
+            automatic = automatic_odds.get(rid, {})
+            start = dt.datetime.combine(day, post_time, tzinfo=races.TRIO_JST) if post_time is not None else None
+            if start is None or automatic.get("scheduled_post") != start.isoformat():
+                automatic = {}
+            if automatic:
+                st.caption("発走10分前の単勝・3連複を自動取得済み")
+            elif st.button("このレースの単勝・3連複オッズを更新", key=f"refresh_odds:{rid}"):
                 refresh_race_odds(c, odds_snapshots)
             latest = odds_snapshots.get(rid, {})
-            trio = latest.get("trio", c.get("market"))
-            win = latest.get("win")
+            trio = automatic.get("trio") or latest.get("trio", c.get("market"))
+            win = automatic.get("win") or latest.get("win")
             try:
                 if registry is None:
                     raise ValueError("騎手DBの接続を確認してください")

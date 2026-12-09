@@ -1,0 +1,7 @@
+FROM python:3.12-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY collect_t10_odds.py drive_db_store.py race_services.py ./
+ENV PYTHONUNBUFFERED=1
+ENTRYPOINT ["python", "collect_t10_odds.py"]

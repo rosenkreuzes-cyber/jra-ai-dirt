@@ -1,0 +1,6 @@
+*
+!Dockerfile.odds
+!requirements.txt
+!collect_t10_odds.py
+!drive_db_store.py
+!race_services.py
