@@ -143,6 +143,20 @@ def refresh_race_odds(card, snapshots):
             st.warning(f"{label}の更新に失敗しました。{exc}")
 
 
+def wager_exclusion_reasons(card):
+    count = sum(bool(entry["active"]) for entry in card["entries"])
+    reasons = []
+    if any(label in card["race_title"] for label in ("新馬", "未勝利", "メイクデビュー")):
+        reasons.append("新馬・未勝利")
+    if count <= 10 or count in (12, 13):
+        reasons.append(f"出走{count}頭")
+    if card.get("target_distance") == 1700:
+        reasons.append("ダート1700m")
+    if card["course"] == "新潟":
+        reasons.append("新潟")
+    return reasons
+
+
 def show_race_odds(card, bets, trio, win):
     combinations = (trio or {}).get("combinations", {})
     buy_lines = []
@@ -150,7 +164,8 @@ def show_race_odds(card, bets, trio, win):
         key = "-".join(map(str, sorted(combo)))
         odds = combinations.get(key, {}).get("odds")
         buy_lines.append(f"{key}（{odds:g}倍）" if odds is not None else f"{key}（未取得）")
-    st.write("**買い目の3連複オッズ**　" + " ／ ".join(buy_lines))
+    if buy_lines:
+        st.write("**買い目の3連複オッズ**　" + " ／ ".join(buy_lines))
     if trio and trio.get("observed"):
         st.caption(f"3連複取得 {trio['observed'][11:19]} JST ｜ {trio['timing']}")
     win_values = (win or {}).get("combinations", {})
@@ -291,10 +306,17 @@ if cards:
     ordered.sort(key=lambda item: (item[0] or dt.time.max, item[1]["course"], item[1]["race_no"]))
     for post_time, c in ordered:
         start_label = post_time.strftime("%H:%M") if post_time is not None else "発走時刻未確認"
-        with race_list.expander(f"{start_label}　{c['race_name']}"):
+        exclusions = wager_exclusion_reasons(c)
+        race_label = f"{start_label}　{c['race_name']}"
+        if exclusions:
+            race_label = f":blue[{race_label}　研究対象]"
+        with race_list.expander(race_label):
             rid = c["netkeiba_race_id"]
             result = saved_results.get(rid)
             saved = saved_predictions.get(rid)
+            eligible = not exclusions
+            if exclusions:
+                st.info("購入対象外　" + "・".join(exclusions))
             automatic = automatic_odds.get(rid, {})
             start = dt.datetime.combine(day, post_time, tzinfo=races.TRIO_JST) if post_time is not None else None
             if start is None or automatic.get("scheduled_post") != start.isoformat():
@@ -311,11 +333,12 @@ if cards:
                     raise ValueError("騎手DBの接続を確認してください")
                 ranking,through=score(c,registry)
                 four=[r["horse_no"] for r in ranking[:4]]
-                eligible=not any(v in c["race_title"] for v in ("新馬","未勝利","メイクデビュー"))
                 timing = races.trio_snapshot_kind(dict(c, race_date=day), now())
                 market = trio if timing == "発走前取得" else None
-                bets, unit = trio_wager(four, market if eligible else None)
+                bets, unit = trio_wager(four, market) if eligible else ([], 0)
                 if saved and saved.get("eligible", True):
+                    if exclusions:
+                        st.caption("以下は保存済みの確定買い目です")
                     chosen = saved.get("bets") or list(itertools.combinations(sorted(saved["top4"]), 3))
                     if saved.get("bet_unit") == 400 and len(chosen) == 1:
                         st.write("確定買い目　3連複1点・400円　" + "－".join(map(str, chosen[0])))
@@ -341,7 +364,7 @@ if cards:
                 st.caption(f"{c['target_going']} ｜ 履歴収録 {through} まで ｜ 指数は100基準の順位用スコア")
                 st.dataframe(ranking_table(ranking, set(result["top3"]) if result else set()),
                              hide_index=True, column_config={"指数": st.column_config.NumberColumn(format="%.2f")})
-                if timing == "発走前取得" and not saved:
+                if eligible and timing == "発走前取得" and not saved:
                     predictions.append(dict(race_id=c["netkeiba_race_id"],race_date=day_key,model=VERSION,
                         top4=four,bets=bets,ranking=ranking,
                         going=c["target_going"],history_through=through,stake=400 if eligible else 0,
@@ -355,7 +378,8 @@ if cards:
     def lock_predictions():
         confirmed = now()
         still_open = {c["netkeiba_race_id"] for c in cards
-                      if races.trio_snapshot_kind(dict(c, race_date=day), confirmed) == "発走前取得"}
+                      if not wager_exclusion_reasons(c)
+                      and races.trio_snapshot_kind(dict(c, race_date=day), confirmed) == "発走前取得"}
         pending = [dict(p, saved_at=confirmed.isoformat()) for p in predictions if p["race_id"] in still_open]
         count=store.write_records("integrated_predictions",pending,overwrite=False)
         st.success(f"Driveに発走前予想を新規保存しました（{count}件）")
