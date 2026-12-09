@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import gzip
+import hashlib
 import itertools
 import json
 import math
@@ -1376,7 +1377,8 @@ def summarize_boxes(scores_by_race: dict[str, dict], races_by_id: dict[str, dict
 
 
 def run_unified_backtest(years: list[int], progress: bool = False, output: Path | None = None,
-                         refresh_extract_cache: bool = False, export_live: Path | None = None) -> dict:
+                         refresh_extract_cache: bool = False, export_live: Path | None = None,
+                         jockey_db: Path | None = None) -> dict:
     import numpy as np
     rider_names, name_to_id, official_rides, metadata = load_jockey_registry()
     metadata["official_rides"] = official_rides
@@ -1418,6 +1420,39 @@ def run_unified_backtest(years: list[int], progress: bool = False, output: Path 
         row["winning_combos"] = race["winning_combos"]
     if not cached_extraction:
         write_extraction_cache(extraction_cache, signature, all_dirt_rows, audit, race_objects)
+
+    official_overlay = {}
+    if jockey_db:
+        with jockey_db.open("rb") as f:
+            official_overlay["db_md5"] = hashlib.file_digest(f, "md5").hexdigest()
+        con = readonly(jockey_db)
+        try:
+            verified = {(rid, no): (jid, day, finish, status) for rid, no, jid, day, finish, status
+                        in con.execute("""SELECT ride.race_id,ride.horse_no,ride.jockey_id,ride.race_date,
+                                                 ride.finish,ride.status FROM official_rides ride
+                                          JOIN jockey_master USING(jockey_id)""")}
+        finally:
+            con.close()
+        matched, reassigned, rejected = Counter(), Counter(), Counter()
+        for row in all_dirt_rows:
+            evidence = verified.get((row["race_id"], row["horse_no"]))
+            if evidence is None:
+                continue
+            jid, day, finish, status = evidence
+            year = row["year"]
+            if (day, finish, status) != (row["date"], row["finish"], row["status"]):
+                rejected[year] += 1
+                continue
+            key = "J:" + jid
+            matched[year] += 1
+            reassigned[year] += row["jockey_key"] != key
+            row["jockey_key"] = key
+            row["jockey_source"] = "jra_official_pdf_verified"
+        if not matched:
+            raise ValueError("騎手DBと公式PDF抽出の一致が0件です")
+        official_overlay.update(matched=matched, reassigned=reassigned, rejected=rejected)
+        if progress:
+            print(f"公式騎乗DBを反映 {dict(matched)} | 騎手ID変更 {dict(reassigned)} | 差異保留 {dict(rejected)}", flush=True)
 
     # Exact-key enrichment may fill official class text for legacy PDF variants.
     con = readonly(RACE_DB)
@@ -1578,7 +1613,7 @@ def run_unified_backtest(years: list[int], progress: bool = False, output: Path 
         fitted = fit_logistic(train, MODEL_VARIANTS[name])
         payload = {"year": year, "through": max(r["date"] for r in all_dirt_rows),
                    "model": fitted, "kernel": kernel_models_by_year[year], "geometry": geometry,
-                   "rider_names": name_to_id}
+                   "rider_names": name_to_id, "official_jockey_db": official_overlay}
         fields = ("date","venue","distance","going","speed_index","surface","weight")
         export_live.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=export_live.parent) as folder:
@@ -1765,18 +1800,20 @@ def main() -> None:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--refresh-extract-cache", action="store_true")
     parser.add_argument("--export-live", type=Path)
+    parser.add_argument("--jockey-db", type=Path, help="公式騎乗を追加照合する騎手DB")
     args = parser.parse_args()
     if args.export_live:
         years = args.years or list(range(2020, 2027))
         run_unified_backtest(years, progress=args.progress,
-                             refresh_extract_cache=args.refresh_extract_cache, export_live=args.export_live)
+                             refresh_extract_cache=args.refresh_extract_cache, export_live=args.export_live,
+                             jockey_db=args.jockey_db)
         print(args.export_live)
         return
     if args.backtest:
         years = args.years or list(range(2020, 2027))
         output = args.output or REPORT_DIR / "unified_speed_index_backtest.json"
         results = run_unified_backtest(years, progress=args.progress, output=output,
-                                       refresh_extract_cache=args.refresh_extract_cache)
+                                       refresh_extract_cache=args.refresh_extract_cache, jockey_db=args.jockey_db)
         print(json.dumps({"report": str(output), "aggregate": results["aggregate"],
                           "walk_forward": results["walk_forward"],
                           "data_audit": results["data_audit"]}, ensure_ascii=False, indent=2))
