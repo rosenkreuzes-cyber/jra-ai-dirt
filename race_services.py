@@ -1275,28 +1275,151 @@ def result_parse_public(soup):
     return top3,value
 
 
-def result_get_public(key, prediction, races):
+def _validated_result_page(key, prediction, races):
     from bs4 import BeautifulSoup
-    day,venue,race_no = result_prediction_target(key,prediction)
-    if not result_can_fetch(key,prediction,races):
+    day, venue, race_no = result_prediction_target(key, prediction)
+    if not result_can_fetch(key, prediction, races):
         raise ValueError("発走前のため、結果はまだ取得できません。")
-    rid = result_provider_id(key,prediction,races)
+    rid = result_provider_id(key, prediction, races)
     url = f"https://race.netkeiba.com/race/result.html?race_id={rid}"
-    # URLの転送先も確認し、速報・別レースの取得結果は受け入れない。
     with mobile_browser_session() as session:
-        response = session.get(url, timeout=(4,10), allow_redirects=True)
+        response = session.get(url, timeout=(4, 10), allow_redirects=True)
         response.raise_for_status()
         resolved = urllib.parse.urlsplit(response.url)
-        if (resolved.scheme!="https" or resolved.hostname!="race.netkeiba.com"
-                or resolved.path!="/race/result.html"
-                or urllib.parse.parse_qs(resolved.query).get("race_id")!=[rid]):
+        if (resolved.scheme != "https" or resolved.hostname != "race.netkeiba.com"
+                or resolved.path != "/race/result.html"
+                or urllib.parse.parse_qs(resolved.query).get("race_id") != [rid]):
             raise ValueError("目的の確定結果ページを開けませんでした。")
         soup = BeautifulSoup(response.content, "html.parser")
-    result_select_check(soup,rid,day,venue,race_no)
-    top3,payout = result_parse_public(soup)
-    return {"top3":top3,"trio_payout_100yen":payout,"source":"netkeiba 結果・払戻",
-            "source_url":url,"fetched_at_utc":datetime.datetime.now(datetime.timezone.utc).isoformat()}
+    result_select_check(soup, rid, day, venue, race_no)
+    return soup, rid, day, venue, url
 
+
+def result_parse_runner_details(soup, card, top3):
+    """Validate *all* starters against the pre-race card. Reject partial pages.
+
+    The returned rows are separate from the settled-bet summary. A malformed
+    runner table must not affect the already confirmed bet or payout record.
+    """
+    from research.time_index.rebuild_speed_index import compact, time_seconds
+    table = soup.select_one("table#All_Result_Table")
+    if table is None or card.get("horse_numbers_unverified"):
+        raise ValueError("全馬結果表または出走馬IDが未確認")
+    expected = {int(e["馬番"]): e for e in card.get("entries", [])}
+    if len(expected) < 4 or len(expected) != len(card.get("entries", [])):
+        raise ValueError("出走表の馬番照合が不十分")
+    columns = None
+    runners = []
+    required = {"着順", "馬番", "馬名", "斤量", "タイム", "騎手"}
+    header_map = {"着順": ("着順",), "馬番": ("馬番",), "馬名": ("馬名",),
+                  "斤量": ("斤量",), "タイム": ("タイム",), "騎手": ("騎手",)}
+    for tr in table.find_all("tr"):
+        cells = tr.find_all(["th", "td"], recursive=False)
+        if not cells:
+            continue
+        names = [compact(cell.get_text(" ", strip=True)) for cell in cells]
+        if "着順" in names and "馬番" in names:
+            columns = {key: next((i for i, name in enumerate(names) if name in aliases), None)
+                       for key, aliases in header_map.items()}
+            if any(columns[key] is None for key in required):
+                raise ValueError("全馬結果の必須列が不足")
+            continue
+        if columns is None or len(cells) <= max(columns.values()):
+            continue
+        number_raw = names[columns["馬番"]]
+        if not re.fullmatch(r"(?:[1-9]|1[0-8])", number_raw):
+            continue
+        number = int(number_raw)
+        entry = expected.get(number)
+        if entry is None or any(r["horse_no"] == number for r in runners):
+            raise ValueError("出走表にない馬番・重複した馬番を検出")
+        name_links = cells[columns["馬名"]].select('a[href*="/horse/"]')
+        actual_name = compact(name_links[0].get_text(" ", strip=True)) if len(name_links) == 1 else names[columns["馬名"]]
+        if compact(entry["馬名"]) != actual_name:
+            raise ValueError(f"馬番{number}の馬名が出走表と不一致")
+        horse_links = {re.search(r"/horse/(\d{10})(?:/|[?#]|$)", a.get("href", "")).group(1)
+                       for a in cells[columns["馬名"]].select("a[href*='/horse/']")
+                       if re.search(r"/horse/(\d{10})(?:/|[?#]|$)", a.get("href", ""))}
+        hid = str(entry.get("馬ID") or "")
+        if not re.fullmatch(r"\d{10}", hid) or (horse_links and horse_links != {hid}):
+            raise ValueError(f"馬番{number}の馬IDを検証できません")
+        raw_finish = names[columns["着順"]]
+        rank_match = re.fullmatch(r"(\d{1,2})(?:着)?", raw_finish)
+        if rank_match:
+            finish = int(rank_match.group(1))
+            started = True
+        elif raw_finish in {"取", "取消", "除", "除外"}:
+            finish, started = None, False
+        elif raw_finish in {"中", "中止", "競走中止"}:
+            finish, started = None, True
+        else:
+            raise ValueError(f"馬番{number}の着順・状態が未確認:{raw_finish}")
+        raw_seconds = names[columns["タイム"]]
+        seconds = time_seconds(raw_seconds) if started and finish is not None else None
+        if finish is not None and (seconds is None or not 45 <= seconds <= 300):
+            raise ValueError(f"馬番{number}の走破時計を確認できません")
+        raw_weight = names[columns["斤量"]]
+        weight_match = re.fullmatch(r"[▲△☆★◇]?(\d{2}(?:\.\d)?)", raw_weight)
+        weight = float(weight_match.group(1)) if weight_match else None
+        if started and (weight is None or not 40 <= weight <= 70):
+            raise ValueError(f"馬番{number}の実斤量を確認できません")
+        rider_cell = cells[columns["騎手"]]
+        rider_names = _jm_name(rider_cell.get_text(" ", strip=True))
+        rider_ids = {_jm_jockey_id_from_href(a.get("href"))
+                     for a in rider_cell.select('a[href*="/jockey/"],a[href*="jockey_id="]')}
+        rider_ids.discard("")
+        if len(rider_ids) > 1:
+            raise ValueError(f"馬番{number}の騎手IDが複数")
+        jockey_id = next(iter(rider_ids)) if rider_ids else None
+        if not jockey_id and _jm_name(entry.get("騎手")) == rider_names:
+            jockey_id = entry.get("jockey_id")
+        runners.append(dict(horse_no=number, horse_id=hid, horse_name=entry["馬名"],
+                            finish=finish, started=started, seconds=seconds,
+                            weight=weight, jockey_id=jockey_id, jockey_name=rider_names))
+    if not columns or not runners:
+        raise ValueError("全出走馬の確定結果が未取得")
+    got = {r["horse_no"] for r in runners}
+    active = {no for no, e in expected.items() if e.get("active")}
+    if not active <= got or len(got) != len(runners):
+        raise ValueError("出走馬の一部が結果表に見つかりません")
+    ranked = {r["finish"]: r["horse_no"] for r in runners if r["finish"] in {1, 2, 3}}
+    if ranked != dict(enumerate(top3, 1)) or len([r for r in runners if r["finish"] == 1]) != 1:
+        raise ValueError("全馬結果と確定3着以内の照合が不一致")
+    return runners
+
+
+def result_get_public_with_runners(key, prediction, races):
+    """Fetch one validated page; preserve the settled-bet result if details fail."""
+    soup, rid, day, venue, url = _validated_result_page(key, prediction, races)
+    top3, payout = result_parse_public(soup)
+    summary = {"top3": top3, "trio_payout_100yen": payout, "source": "netkeiba 結果・払戻",
+               "source_url": url,
+               "fetched_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat()}
+    try:
+        runners = result_parse_runner_details(soup, prediction, top3)
+        result_surface, result_distance, _ = mobile_race_surface(soup)
+        distance = int(prediction["target_distance"])
+        # Use the *actual published result going*, never the morning card's
+        # possibly outdated going. A missing result track state is not inferred.
+        going = going_netkeiba_card(soup)
+        if (venue != prediction.get("course") or result_surface != "ダート"
+                or result_distance != distance or not (800 <= distance <= 3600) or not going):
+            raise ValueError("確定結果の距離・馬場状態を確認できません")
+        detailed = {"race_id": rid, "race_date": day.isoformat(), "venue": venue,
+                    "distance": distance, "going": going, "runners": runners,
+                    "source": "netkeiba 確定全馬結果", "source_url": url,
+                    "fetched_at_utc": summary["fetched_at_utc"]}
+        return summary, detailed, None
+    except (ValueError, TypeError, KeyError, IndexError) as exc:
+        return summary, None, str(exc)
+
+
+def result_get_public(key, prediction, races):
+    soup, rid, day, venue, url = _validated_result_page(key, prediction, races)
+    top3, payout = result_parse_public(soup)
+    return {"top3": top3, "trio_payout_100yen": payout, "source": "netkeiba 結果・払戻",
+            "source_url": url,
+            "fetched_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat()}
 
 def result_can_fetch(key, prediction, races, now=None):
     now = now or datetime.datetime.now(TRIO_JST)

@@ -3,13 +3,20 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import heapq
+import json
+import sqlite3
 import time
+from pathlib import Path
+from requests import HTTPError
 
 import drive_db_store as store
 import race_services as races
+from integrated_index import VERSION, MODEL_PATH, score
+from wager_policy import trio_wager, wager_exclusion_reasons
 
 MINUTE = dt.timedelta(minutes=1)
 LEAD = 10 * MINUTE
+RESULTS_AT = dt.time(17, 40)
 
 
 def now():
@@ -28,14 +35,19 @@ def post_time(day, page):
     return dt.datetime.combine(day, dt.time(hour, minute), tzinfo=races.TRIO_JST)
 
 
-def get_dirt_post(day, race_id, http):
+def get_dirt_page(day, race_id, http):
     url = f"https://race.netkeiba.com/race/shutuba.html?race_id={race_id}"
     page = races.mobile_get_soup(url, session=http, tries=1)
     races.mobile_validate_race_page(page, race_id, day)
     surface, _, _ = races.mobile_race_surface(page)
     if surface == "不明":
         raise ValueError("コース区分未確認")
-    return post_time(day, page) if surface == "ダート" else None
+    return (post_time(day, page), page) if surface == "ダート" else (None, None)
+
+
+def parse_card(page, day, race_id):
+    card, entries, _ = races.mobile_parse_shutuba(page, race_id, day)
+    return dict(card, entries=entries, race_date=day.isoformat())
 
 
 def fetch_market(fetch, race_id):
@@ -49,7 +61,7 @@ def fetch_market(fetch, race_id):
 
 def capture(day, expected, race_id):
     with races.mobile_browser_session() as http:
-        start = get_dirt_post(day, race_id, http)
+        start, page = get_dirt_page(day, race_id, http)
     if start is None:
         return None, None
     due = start - LEAD
@@ -66,15 +78,169 @@ def capture(day, expected, race_id):
     if not all(due <= stamp < due + MINUTE for stamp in (win_at, trio_at)):
         print(f"10分前の取得枠を超過 {race_id}", flush=True)
         return None, None
-    return None, dict(race_id=race_id, race_date=day.isoformat(), scheduled_post=start.isoformat(),
-                      target_at=due.isoformat(), win=win, trio=trio)
+    record = dict(race_id=race_id, race_date=day.isoformat(), scheduled_post=start.isoformat(),
+                  target_at=due.isoformat(), win=win, trio=trio)
+    try:
+        record["card"] = parse_card(page, day, race_id)
+    except Exception as exc:
+        record["prediction_status"] = "出走表確認失敗"
+        print(f"出走表の解析失敗 {race_id} {exc}", flush=True)
+    return None, record
+
+
+def make_prediction(record, registry):
+    card = record["card"]
+    exclusions = wager_exclusion_reasons(card)
+    ranking, through = score(card, registry)
+    top4 = [row["horse_no"] for row in ranking[:4]]
+    bets, unit = trio_wager(top4, record["trio"]) if not exclusions else ([], 0)
+    confirmed = now()
+    if confirmed >= dt.datetime.fromisoformat(record["scheduled_post"]):
+        raise ValueError("発走時刻を過ぎたため確定保留")
+    return dict(race_id=record["race_id"], race_date=record["race_date"], model=VERSION,
+                top4=top4, ranking=ranking, bets=bets, bet_unit=unit,
+                stake=unit * len(bets), eligible=not exclusions, exclusion_reasons=exclusions,
+                going=card["target_going"], history_through=through,
+                saved_at=confirmed.isoformat(), market=record["trio"], win_market=record["win"],
+                origin="cloud_t10")
 
 
 def archive(records):
     if records:
-        count = store.write_records("integrated_t10_odds", records.values(), overwrite=False)
-        print(f"Drive競走DBへの新規保存 {count}レース", flush=True)
+        odds = [{k: v for k, v in row.items() if k not in {"card", "prediction"}}
+                for row in records.values()]
+        predictions = [row["prediction"] for row in records.values() if row.get("prediction")]
+        counts = store.write_record_batches([
+            ("integrated_t10_odds", odds, False),
+            ("integrated_predictions", predictions, False)])
+        print(f"Drive新規保存 オッズ {counts['integrated_t10_odds']}件 / "
+              f"自動確定・研究記録 {counts['integrated_predictions']}件", flush=True)
 
+
+def _collect_result_rows(day, cards, stop_before=None):
+    """Collect verified rows without modifying Drive (shared by live/repair jobs).
+
+    A rate-limit or time budget stops the whole scan instead of requesting more
+    races; already verified rows can still be safely committed in one batch.
+    """
+    existing = store.read_records("integrated_results", race_date=day)
+    existing_details = store.read_records("integrated_runner_results", race_date=day)
+    summaries, details = [], []
+    stop = False
+    for race_id, card in cards.items():
+        if race_id in existing and race_id in existing_details:
+            continue
+        # Leave time for one large Drive upload before the first T-10 deadline.
+        if stop_before and now() >= stop_before:
+            print("T-10保護のため履歴補完を中断し次回再開します", flush=True)
+            stop = True
+            break
+        race = dict(card, race_date=day)
+        try:
+            summary, detail, reason = races.result_get_public_with_runners(
+                races.race_key(day, race), card, [race])
+            if race_id in existing:
+                before = existing[race_id]
+                if (summary["top3"] != before.get("top3") or
+                        summary["trio_payout_100yen"] != before.get("trio_payout_100yen")):
+                    print(f"確定済み結果との不一致。履歴追加保留 {race_id}", flush=True)
+                    continue
+            else:
+                summaries.append(dict(summary, race_id=race_id, race_date=day.isoformat()))
+            if detail is not None and race_id not in existing_details:
+                details.append(detail)
+            elif reason:
+                print(f"全出走馬履歴の追加保留 {race_id}: {reason}", flush=True)
+        except Exception as exc:
+            print(f"結果取得保留 {race_id} {exc}", flush=True)
+            if isinstance(exc, HTTPError) and exc.response is not None and exc.response.status_code in (403, 429):
+                print("接続先の制限を受けたため、残りの結果取得を停止します", flush=True)
+                stop = True
+                break
+        time.sleep(2)
+    return summaries, details, len(existing.keys() & cards.keys()), len(existing_details.keys() & cards.keys()), stop
+
+
+def _store_result_rows(summaries, details):
+    """A single append-only Drive upload for payouts and runner/rider history."""
+    if not summaries and not details:
+        return {"integrated_results": 0, "integrated_runner_results": 0}
+    counts = store.write_record_batches([
+        ("integrated_results", summaries, False),
+        ("integrated_runner_results", details, False)])
+    print(f"Drive結果の新規保存 {counts['integrated_results']}件 / "
+          f"全馬・騎手履歴 {counts['integrated_runner_results']}レース", flush=True)
+    return counts
+
+
+def collect_results(day, cards):
+    """Preserve settled payouts and append only verified full runner details."""
+    if not cards:
+        return
+    scheduled = dt.datetime.combine(day, RESULTS_AT, tzinfo=races.TRIO_JST)
+    delay = (scheduled - now()).total_seconds()
+    if delay > 0:
+        print(f"結果取得予定 {scheduled:%H:%M} JST", flush=True)
+        time.sleep(delay)
+    summaries, details, old_summaries, old_details, _ = _collect_result_rows(day, cards)
+    _store_result_rows(summaries, details)
+    print(f"結果確認 {old_summaries + len(summaries)}/{len(cards)}件、"
+          f"全馬履歴 {old_details + len(details)}/{len(cards)}件", flush=True)
+
+
+def model_history_through():
+    with sqlite3.connect(MODEL_PATH.resolve().as_uri() + "?mode=ro", uri=True) as db:
+        return json.loads(db.execute("SELECT payload FROM meta").fetchone()[0])["through"]
+
+
+def repair_pending(stop_before=None):
+    """Repair all known prior dirt-race days, with one version-checked upload.
+
+    The Cloud Run collector runs this automatically before T-10. Incomplete
+    races are left pending, never guessed or marked complete on fetch failures.
+    """
+    start = model_history_through()
+    pending = store.pending_history_cards(start, now().date())
+    count = sum(map(len, pending.values()))
+    if not pending:
+        print(f"Drive未補完全馬履歴 0件（起点 {start}）", flush=True)
+        return 0
+    print(f"Drive未補完全馬履歴 {len(pending)}開催日 / {count}レース", flush=True)
+    summaries, details = [], []
+    for day, cards in sorted(pending.items()):
+        day_summaries, day_details, _, _, stopped = _collect_result_rows(
+            day, cards, stop_before=stop_before)
+        summaries.extend(day_summaries)
+        details.extend(day_details)
+        if stopped:
+            break
+    _store_result_rows(summaries, details)
+    remaining = store.pending_history_cards(start, now().date())
+    missing = sum(map(len, remaining.values()))
+    print(f"Drive履歴補完: 成功{len(details)}レース / 未補完{missing}レース", flush=True)
+    return missing
+
+
+def drive_write_preflight():
+    """Read-only operational check. Does not claim a test upload succeeded."""
+    result = store.drive_write_preflight()
+    print(f"Drive更新事前確認 OK: file_id={result['file_id']} "
+          f"version={result['version']} size={result['size']} "
+          f"free_tmp_bytes={result['free_tmp_bytes']}", flush=True)
+    return result
+
+
+def backfill_results(day):
+    if day >= now().date():
+        raise ValueError("当日・未来日のバックフィルは実行しません")
+    stored = store.read_records("integrated_days", race_date=day)
+    record = stored.get(day.isoformat())
+    if not record or not record.get("cards"):
+        raise RuntimeError(f"{day} のDrive保存済み出走表がありません。推測して追加しません")
+    cards = {str(card["netkeiba_race_id"]): card for card in record["cards"]
+             if card.get("netkeiba_race_id") and card.get("is_dirt_race")}
+    print(f"{day} 保存済み出走表から{len(cards)}レースを照合", flush=True)
+    collect_results(day, cards)
 
 def run(day, archive_only=False):
     bucket = store.setting("ODDS_STAGING_BUCKET")
@@ -85,21 +251,40 @@ def run(day, archive_only=False):
         if archive_only:
             archive(records)
             return
+        try:
+            registry = store.jockey_registry()
+        except Exception as exc:
+            registry = {}
+            print(f"騎手名DBの照合を保留。出走表の騎手IDを使用します {exc}", flush=True)
+        cards = {}
         with races.mobile_browser_session() as http:
             ids, log = races.mobile_discover_race_ids(day, http, 1, 12)
             if not ids:
                 raise RuntimeError("開催レースID未確認 " + " / ".join(log))
             queue = []
             for race_id in ids:
-                if race_id in records:
-                    continue
                 try:
-                    start = get_dirt_post(day, race_id, http)
+                    start, page = get_dirt_page(day, race_id, http)
                     if start:
-                        heapq.heappush(queue, (start - LEAD, race_id))
+                        if race_id not in records:
+                            heapq.heappush(queue, (start - LEAD, race_id))
+                        cards[race_id] = parse_card(page, day, race_id)
                 except Exception as exc:
                     print(f"出走表確認失敗 {race_id} {exc}", flush=True)
         print(f"{day} 取得予定 {len(queue)}レース", flush=True)
+        if str(store.setting("JRA_HISTORY_AUTO_REPAIR") or "1").strip().lower() not in {"0", "false", "off"}:
+            # Never delay the pre-race snapshots to repair historical results.
+            earliest = min((due for due, _ in queue), default=now() + dt.timedelta(hours=2))
+            deadline = min(now() + dt.timedelta(minutes=18), earliest - dt.timedelta(minutes=12))
+            if deadline > now() + dt.timedelta(minutes=2):
+                try:
+                    remaining = repair_pending(stop_before=deadline)
+                    if remaining:
+                        print(f"履歴補完未完了{remaining}レース。未検証履歴の推定使用はしません", flush=True)
+                except Exception as exc:
+                    print(f"自動履歴補完保留（オッズ取得は継続）: {exc}", flush=True)
+            else:
+                print("T-10取得が近いため開始前の履歴補完を次回へ延期", flush=True)
         while queue:
             due, race_id = heapq.heappop(queue)
             wait = (due - now()).total_seconds()
@@ -120,20 +305,73 @@ def run(day, archive_only=False):
                     if reschedule:
                         heapq.heappush(queue, reschedule)
                     if record:
+                        if record.get("card"):
+                            cards[rid] = record["card"]
+                            try:
+                                record["prediction"] = make_prediction(record, registry)
+                                record["prediction_status"] = "自動確定"
+                            except Exception as exc:
+                                record["prediction_status"] = f"採点保留 {exc}"
+                                print(f"{rid} {record['prediction_status']}", flush=True)
                         records[rid] = record
                         changed = True
                         print(f"単勝・3連複取得 {rid} {record['trio']['observed']}", flush=True)
             if changed:
                 store.save_t10_stage(session, bucket, day, records)
-        archive(records)
+        for rid, record in records.items():
+            if record.get("card"):
+                cards.setdefault(rid, record["card"])
+        try:
+            archive(records)
+            if cards:
+                store.write_records("integrated_days", [dict(race_id=day.isoformat(),
+                                    race_date=day.isoformat(), cards=list(cards.values()))], overwrite=False)
+        finally:
+            collect_results(day, cards)
+
+
+def audit_history(days):
+    """Read-only completeness report for scheduled and backfilled races."""
+    for day in sorted(set(days)):
+        stored = store.read_records("integrated_days", race_date=day).get(day.isoformat(), {})
+        race_ids = {str(c.get("netkeiba_race_id")) for c in stored.get("cards", [])
+                    if c.get("is_dirt_race") and c.get("netkeiba_race_id")}
+        summaries = store.read_records("integrated_results", race_date=day)
+        details = store.read_records("integrated_runner_results", race_date=day)
+        complete = race_ids & set(details)
+        starters = sum(sum(bool(row.get("started", True)) for row in details[rid]["runners"])
+                       for rid in complete)
+        print(f"{day}: 対象{len(race_ids)} / 払戻{len(race_ids & set(summaries))} / "
+              f"全馬履歴{len(complete)} / 走者履歴{starters} / "
+              f"未補完{','.join(sorted(race_ids - complete)) or 'なし'}", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--archive-date", type=dt.date.fromisoformat,
-                        help="指定日の取得済みオッズだけをDriveへ再反映 (YYYY-MM-DD)")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--archive-date", type=dt.date.fromisoformat,
+                       help="指定日の取得済みオッズだけをDriveへ再反映 (YYYY-MM-DD)")
+    modes.add_argument("--backfill-results", nargs="+", type=dt.date.fromisoformat,
+                       metavar="YYYY-MM-DD", help="Drive保存済み出走表から全馬詳細結果を補完")
+    modes.add_argument("--audit-history", nargs="+", type=dt.date.fromisoformat,
+                       metavar="YYYY-MM-DD", help="Drive上の結果・全馬履歴の保存件数を読み取り専用監査")
+    modes.add_argument("--repair-pending", action="store_true",
+                       help="過去の保存済み出走表を照合し不足する全馬・騎手結果をDriveへ一括補完")
+    modes.add_argument("--drive-write-preflight", action="store_true",
+                       help="サービスアカウントのDrive更新権限・容量・DB整合性を読み取り専用診断")
     args = parser.parse_args()
-    run(args.archive_date or now().date(), archive_only=args.archive_date is not None)
+    if args.backfill_results:
+        for day in sorted(set(args.backfill_results)):
+            backfill_results(day)
+    elif args.audit_history:
+        audit_history(args.audit_history)
+    elif args.drive_write_preflight:
+        drive_write_preflight()
+    elif args.repair_pending:
+        if repair_pending():
+            raise SystemExit("一部の履歴が未補完です。原因を確認し次回再実行してください")
+    else:
+        run(args.archive_date or now().date(), archive_only=args.archive_date is not None)
 
 
 if __name__ == "__main__":

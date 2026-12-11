@@ -38,7 +38,8 @@ CHUNK = 8 * 1024 * 1024
 _CACHED_META = None
 _CACHED_PATH = None
 RECORD_KINDS = {"predictions", "results", "snapshots", "integrated_predictions",
-                "integrated_results", "integrated_days", "integrated_t10_odds"}
+                "integrated_results", "integrated_days", "integrated_t10_odds",
+                "integrated_runner_results"}
 
 
 def setting(name):
@@ -350,17 +351,28 @@ def read_horse_histories(horse_ids: Iterable[str], target_date):
 
 @serialized
 @shared_drive_writer
-def write_records(kind: str, records: Iterable[dict], overwrite: bool = True):
-    if kind not in RECORD_KINDS:
-        raise ValueError("unsupported record kind")
+def write_record_batches(batches):
+    """Commit several app_record kinds using ONE Drive version-checked upload.
+
+    batches: [(kind, records, overwrite), ...]. Every batch is insert-only by
+    default when used by the automatic collector. Any error rolls back the
+    complete local copy without uploading a partial transaction.
+    """
     global _CACHED_META, _CACHED_PATH
-    records = list(records)
-    if not records:
-        return 0
+    normalized = []
+    counts = {}
+    for kind, records, overwrite in batches:
+        if kind not in RECORD_KINDS or kind in counts:
+            raise ValueError("unsupported or duplicated record kind")
+        rows = list(records)
+        counts[kind] = 0
+        if rows:
+            normalized.append((kind, rows, bool(overwrite)))
+    if not normalized:
+        return counts
     session = _session()
     path, before = _ensure_local(session)
-    free = shutil.disk_usage(path.parent).free
-    if free < path.stat().st_size + 64 * 1024 * 1024:
+    if shutil.disk_usage(path.parent).free < path.stat().st_size + 64 * 1024 * 1024:
         raise RuntimeError("Drive DB更新用の一時ディスク容量が不足しています")
     fd, temp_name = tempfile.mkstemp(prefix="db-update-", suffix=".db", dir=path.parent)
     os.close(fd)
@@ -372,31 +384,40 @@ def write_records(kind: str, records: Iterable[dict], overwrite: bool = True):
             con.execute("PRAGMA journal_mode=DELETE")
             con.execute("BEGIN IMMEDIATE")
             con.execute("CREATE TABLE IF NOT EXISTS app_records(kind TEXT NOT NULL,race_id TEXT NOT NULL,race_date TEXT,payload_json TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(kind,race_id))")
-            changed = 0
-            for record in records:
-                rid = str(record.get("race_id") or "")
-                if not rid:
-                    raise ValueError("race_id is required")
-                exists = con.execute("SELECT 1 FROM app_records WHERE kind=? AND race_id=?", (kind, rid)).fetchone()
-                if exists and not overwrite:
-                    continue
-                changed += 1
-                con.execute("INSERT INTO app_records VALUES(?,?,?,?,?) ON CONFLICT(kind,race_id) DO UPDATE SET race_date=excluded.race_date,payload_json=excluded.payload_json,updated_at=excluded.updated_at",
-                    (kind, rid, str(record.get("race_date") or ""), json.dumps(record, ensure_ascii=False, allow_nan=False), str(record.get("updated_at_utc") or "")))
+            for kind, records, overwrite in normalized:
+                for record in records:
+                    rid = str(record.get("race_id") or "")
+                    if not rid:
+                        raise ValueError("race_id is required")
+                    exists = con.execute("SELECT 1 FROM app_records WHERE kind=? AND race_id=?", (kind, rid)).fetchone()
+                    if exists and not overwrite:
+                        continue
+                    counts[kind] += 1
+                    con.execute("INSERT INTO app_records VALUES(?,?,?,?,?) ON CONFLICT(kind,race_id) "
+                        "DO UPDATE SET race_date=excluded.race_date,payload_json=excluded.payload_json,updated_at=excluded.updated_at",
+                        (kind, rid, str(record.get("race_date") or ""),
+                         json.dumps(record, ensure_ascii=False, allow_nan=False),
+                         str(record.get("updated_at_utc") or record.get("fetched_at_utc") or "")))
             con.commit()
         except Exception:
             con.rollback()
             raise
         finally:
             con.close()
-        if not changed:
-            return 0
+        if not any(counts.values()):
+            return counts
         updated = _upload(session, temp, before)
         temp.replace(path)
         _CACHED_META, _CACHED_PATH = updated, path
-        return changed
+        return counts
     finally:
         temp.unlink(missing_ok=True)
+
+
+def write_records(kind: str, records: Iterable[dict], overwrite: bool = True):
+    if kind not in RECORD_KINDS:
+        raise ValueError("unsupported record kind")
+    return write_record_batches([(kind, records, overwrite)])[kind]
 
 
 @serialized
@@ -418,3 +439,125 @@ def write_snapshots(races):
         finally: con.close()
         _upload(session,temp,before); shutil.move(str(temp),str(path))
     finally: temp.unlink(missing_ok=True)
+
+
+@serialized
+def read_index_updates(after_date, target_date):
+    """Read full validated results and historic winner times from *Drive* DB.
+
+    No locally regenerated model is used as a source of truth. The model's old
+    immutable history is the baseline; rows dated after that baseline come
+    from the version-checked Drive SQLite copy. Never return target-day rows.
+    """
+    start = datetime.date.fromisoformat(str(target_date)[:10]) - datetime.timedelta(days=1826)
+    end = str(target_date)[:10]
+    session = _session()
+    path, _meta = _ensure_local(session)
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        race_rows = db.execute(
+            "SELECT payload_json FROM app_records WHERE kind='integrated_runner_results' "
+            "AND race_date>? AND race_date<? ORDER BY race_date,race_id",
+            (str(after_date)[:10], end)).fetchall()
+        cards_by_day = db.execute(
+            "SELECT race_date,payload_json FROM app_records WHERE kind='integrated_days' "
+            "AND race_date>? AND race_date<?",
+            (str(after_date)[:10], end)).fetchall()
+        detailed_ids = {str(json.loads(payload).get("race_id")) for (payload,) in race_rows}
+        missing = {}
+        for day, raw in cards_by_day:
+            for card in json.loads(raw).get("cards", []):
+                rid = str(card.get("netkeiba_race_id") or "")
+                if card.get("is_dirt_race") and rid and rid not in detailed_ids:
+                    missing.setdefault(day, []).append(rid)
+        if missing:
+            details = " / ".join(f"{day}:{len(ids)}レース" for day, ids in sorted(missing.items()))
+            raise RuntimeError("Driveに確定結果はありますが全馬履歴が未反映です。"
+                               f"予想への古い履歴の混入を避けて採点を保留します: {details}")
+        winner_rows = db.execute(
+            'SELECT date,競馬場,距離m,馬場,win_seconds FROM "統合ダート履歴" '
+            'WHERE date>=? AND date<? AND CAST(finish AS REAL)=1',
+            (start.isoformat(), end)).fetchall()
+    return winner_rows, [json.loads(payload) for (payload,) in race_rows]
+
+
+@serialized
+def pending_history_cards(after_date, before_date):
+    """Get only confirmed-older race cards missing verified runner histories.
+
+    Keys are real dates; values are stored cards keyed by provider race ID. No
+    fabricated races, no future race, and no change to the Drive master.
+    """
+    start = str(after_date)[:10]
+    end = str(before_date)[:10]
+    session = _session()
+    path, _ = _ensure_local(session)
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute(
+            "SELECT race_date,payload_json FROM app_records WHERE kind='integrated_days' "
+            "AND race_date>? AND race_date<? ORDER BY race_date", (start, end)).fetchall()
+        existing = {rid for (rid,) in db.execute(
+            "SELECT race_id FROM app_records WHERE kind='integrated_runner_results' "
+            "AND race_date>? AND race_date<?", (start, end))}
+    missing = {}
+    for day, raw in rows:
+        race_date = datetime.date.fromisoformat(day)
+        for card in json.loads(raw).get("cards", []):
+            rid = str(card.get("netkeiba_race_id") or "")
+            if rid and rid not in existing and card.get("is_dirt_race"):
+                if card.get("race_date") and str(card["race_date"])[:10] != day:
+                    raise RuntimeError("Drive出走表の開催日が保存日と一致しません")
+                if len(rid) != 12 or not rid.isdigit():
+                    raise RuntimeError("Drive出走表のレースIDに不正値")
+                if rid in missing.get(race_date, {}):
+                    raise RuntimeError("Drive出走表のレースID重複")
+                missing.setdefault(race_date, {})[rid] = card
+    return missing
+
+
+@serialized
+def drive_write_preflight():
+    """Check Google permissions and temp capacity; no Drive bytes are replaced.
+
+    Cloud Run must supply service-account credentials and the GCS lock bucket.
+    This is not a substitute for a successful production upload/readback.
+    """
+    bucket = setting("ODDS_STAGING_BUCKET")
+    if not bucket:
+        raise RuntimeError("ODDS_STAGING_BUCKET 未設定。共有ロック無しで本番DBを更新できません")
+    session = _session()
+    params = {"fields": "id,name,size,md5Checksum,version,capabilities(canEdit,canModifyContent)"}
+    response = session.get(API + RACE_DB_FILE_ID, params=params, timeout=60)
+    _raise_for_drive_error(response)
+    meta = response.json()
+    caps = meta.get("capabilities") or {}
+    if not caps.get("canEdit") or not caps.get("canModifyContent"):
+        raise RuntimeError("Drive競走DBのサービスアカウントに内容更新権限がありません")
+    size = int(meta.get("size") or 0)
+    if not size or not meta.get("md5Checksum") or not meta.get("version"):
+        raise RuntimeError("DriveのDBサイズ・MD5・版番号を検証できません")
+    local_free = shutil.disk_usage(_path().parent).free
+    # Full download + transactional copy; one additional jockey DB may coexist.
+    needed = size * 3 + 900 * 1024 * 1024
+    if local_free < needed:
+        raise RuntimeError(f"Cloudの一時領域が不足: 必要={needed}, 空き={local_free}")
+    # This actually streams and verifies the complete DB through the production
+    # service account; a metadata-only permission check is not sufficient.
+    path, downloaded = _ensure_local(session)
+    if (str(downloaded.get("version")) != str(meta["version"]) or
+            downloaded.get("md5Checksum") != meta["md5Checksum"]):
+        raise RuntimeError("DB取得中にDriveの版が変わりました。上書きしません")
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        required = {"app_records", "統合ダート履歴"}
+        actual = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not required <= actual:
+            raise RuntimeError("Drive競走DBの必須テーブルが不足")
+        if db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+            raise RuntimeError("Drive競走DBのSQLite整合性検査に失敗")
+    # Jockey DB remains read-only in this feature; confirm it is available.
+    jockey_meta = _metadata(session, "15Ej_oVtCCcFBDhqNyCMH03fXEv1IEJGp")
+    if not int(jockey_meta.get("size") or 0) or not jockey_meta.get("md5Checksum"):
+        raise RuntimeError("騎手DBの参照が確認できません")
+    return {"file_id": meta["id"], "version": meta["version"],
+            "size": size, "free_tmp_bytes": local_free,
+            "can_edit": True, "lock_bucket_configured": True,
+            "streamed_sqlite_integrity": True, "jockey_drive_metadata": True}

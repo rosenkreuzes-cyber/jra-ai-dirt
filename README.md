@@ -9,7 +9,8 @@
 | ファイル | 役割 |
 | --- | --- |
 | `app.py` | スマートフォン向けの予想・結果・長期成績 |
-| `integrated_index.py` | 統合指数を計算 |
+| `integrated_index.py` | 統合指数を計算。Driveで追加された確定履歴を反映 |
+| `live_history.py` | 2026-11-30以降の全馬確定結果を、学習済み係数を変えずに馬・騎手の指数履歴に反映 |
 | `race_services.py` | 出走表・実斤量・馬場・オッズ・結果を取得 |
 | `drive_db_store.py` | Drive SQLiteの読み書きと照合 |
 | `models/integrated_2026.sqlite` | 2026年用の学習済み係数と2026-11-30までの指数計算用履歴 |
@@ -42,3 +43,12 @@ Streamlit Cloud の App settings → Secrets に、サービスアカウント�
 ```
 
 研究側はローカルの公式PDFと照合済みSQLiteを入力にします。Streamlitで運用する際のDBはDriveです。
+
+
+## Driveの最新履歴・Cloud Runの自動収集 (2026-12修正)
+
+`models/integrated_2026.sqlite` は11/30までの元モデルと、再学習不要な固定基準履歴です。**以降の競走結果は、Drive競走DBの `app_records / integrated_runner_results` の検証済みレースを、レース発走日の前日まで重ねて採点します。** 固定モデルを更新するためのローカルPCは必要ありません。Drive参照に失敗すると採点を保留します。
+
+既存Cloud Runジョブ（土日08:20 JST開始、各レースT-10、17:40以降の結果収集）は維持し、17:40以降に全出走馬・騎手の詳細確定履歴の追記を追加しました。過去に既に保存された結果・予想は上書きしません。
+
+12/5・12/6の未反映分は、修正版をCloud Run環境に配備後、1回 `--backfill-results 2026-12-05 2026-12-06` を実行します。`--audit-history 2026-12-05 2026-12-06` で保存件数を監査できます。**修正版ZIPを配布するだけではDrive DBは更新されません**。詳細は `DRIVE_UPDATE_GUIDE.md` に記載しています。

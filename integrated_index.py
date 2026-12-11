@@ -7,6 +7,7 @@ from contextlib import closing
 from pathlib import Path
 
 from research.time_index.rebuild_speed_index import compact, make_runner_features, predict_logistic
+from live_history import make_updates
 
 MODEL_PATH = Path(__file__).resolve().parent / "models" / "integrated_2026.sqlite"
 VERSION = "統合指数2026・公式騎乗DB反映"
@@ -31,17 +32,26 @@ def score(race, registry):
         def history(kind, key):
             record = db.execute("SELECT payload FROM history WHERE kind=? AND key=?", (kind,key)).fetchone()
             return json.loads(gzip.decompress(record[0])) if record else []
+        # Every score reads the version-checked Drive master, not a stale local
+        # model snapshot. If Drive is unavailable, do not silently claim the
+        # fixed 11/30 index was calculated with current history.
+        import drive_db_store as store
+        winners, verified_races = store.read_index_updates(meta["through"], day)
+        new_horses, new_riders = make_updates(winners, verified_races, meta,
+                                              lambda hid: history("horse", hid))
+        latest_verified = max((r["race_date"] for r in verified_races), default=meta["through"])
         horses, riders, partners = {}, {}, defaultdict(list)
         rows = []
         for entry in entries:
             hid = str(entry["馬ID"])
+            original_hid = hid
             runs = history("horse",hid)
             if not runs and entry["age"]:
                 alias = f"HNAME:{compact(entry['馬名'])}:{int(day[:4])-entry['age']}"
                 runs = history("horse",alias)
                 if runs:
                     hid = alias
-            horses[hid] = runs
+            horses[hid] = sorted(runs + new_horses.get(original_hid, []), key=lambda r: r["date"])
             jid = entry.get("jockey_id")
             name = compact(registry.get(jid) or entry["騎手"])
             jid = jid or meta["rider_names"].get(name)
@@ -51,8 +61,9 @@ def score(race, registry):
                 by_name = history("rider","N:"+name)
                 if by_name:
                     key, recs = "N:"+name, by_name
+            recs = sorted(recs + new_riders.get(key, []), key=lambda r: r["date"])
             riders[key] = recs
-            partners[key,hid] = [r for r in recs if r["horse_id"]==hid]
+            partners[key,hid] = [r for r in recs if r["horse_id"] in {hid, original_hid}]
             rows.append(dict(date=day,horse_id=hid,jockey_key=key,venue=race["course"],
                              distance=race["target_distance"],going=race["target_going"],
                              weight=entry["weight"],age=entry["age"],sex=entry["sex"]))
@@ -62,4 +73,4 @@ def score(race, registry):
                     weight=e["weight"],score=value,horse_runs=f["dirt_speed_count"],
                     rider_rides=f["rider_residual_count_all"])
                for e,f,value in zip(entries,features,logits)]
-    return sorted(ranking,key=lambda r:(-r["score"],r["horse_no"])),meta["through"]
+    return sorted(ranking,key=lambda r:(-r["score"],r["horse_no"])), latest_verified
