@@ -1,8 +1,10 @@
+# Runtime dependencies of the pre-existing JRA application and Cloud Run collector.
+# No new third-party library is required by the live history overlay itself.
 streamlit>=1.37,<2
 pandas>=2.0
 numpy>=1.24
 openpyxl>=3.1
 requests>=2.31
 beautifulsoup4>=4.12
-google-auth>=2.40,<3
-PyMuPDF>=1.24,<2
+google-auth>=2.0
+PyMuPDF>=1.24
