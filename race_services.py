@@ -769,16 +769,47 @@ def going_jra_site(venue_races, checked):
     return out
 
 
+def _going_observed_datetime(value):
+    """Parse JRA/netkeiba/persisted timestamps to aware JST datetime, never by string order."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime.datetime):
+        stamp = value
+    elif isinstance(value, str):
+        try:
+            stamp = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=TRIO_JST)
+    return stamp.astimezone(TRIO_JST)
+
+
+def _going_not_older(new_value, existing_value):
+    """Preserve a trusted existing observation if either timestamp is invalid."""
+    if not existing_value:
+        return _going_observed_datetime(new_value) is not None
+    new_stamp = _going_observed_datetime(new_value)
+    old_stamp = _going_observed_datetime(existing_value)
+    return new_stamp is not None and old_stamp is not None and new_stamp >= old_stamp
+
+
 def going_apply(race, reading):
     if not reading:
         return False
     label, source, observed, url, checked=reading
-    if observed and race.get("going_observed_at") and observed<race["going_observed_at"]:
+    previous = race.get("going_observed_at")
+    if previous and (not observed or not _going_not_older(observed, previous)):
+        return False
+    if observed and _going_observed_datetime(observed) is None:
         return False
     if (not going_normalize(label) or not race.get("is_dirt_race") or
             race.get("race_date")!=checked.date() or trio_snapshot_kind(race,checked)!="発走前取得"):
         return False
-    race.update(target_going=going_normalize(label),going_source=source,going_observed_at=observed,
+    race.update(target_going=going_normalize(label),going_source=source,
+                going_observed_at=_going_observed_datetime(observed).isoformat() if observed else None,
                 going_checked_at=checked.isoformat(timespec="seconds"),going_source_url=url)
     return True
 
@@ -812,10 +843,13 @@ def going_update_races(races, refetch_netkeiba=False):
     for rid,r in candidates:
         reading=jra.get(rid)
         backup=track.get(rid[4:6])
-        if backup and (not reading or (reading[2] and backup[1]>reading[2])):
-            # オッズ取得や天気の変化ではなく、実際の公表馬場値のみ。
-            race_observed=r.get("going_observed_at")
-            if not race_observed or backup[1]>=race_observed:
+        if backup and (not reading or (reading[2] and
+                    _going_observed_datetime(backup[1]) is not None and
+                    _going_observed_datetime(reading[2]) is not None and
+                    _going_observed_datetime(backup[1]) > _going_observed_datetime(reading[2]))):
+            # JRAとnetkeibaの公表時刻は同じ日時型で比較。古い値を上書きしない。
+            race_observed = r.get("going_observed_at")
+            if _going_not_older(backup[1], race_observed):
                 reading=(backup[0],"netkeiba 当日ダート馬場",backup[1],track_url,datetime.datetime.now(TRIO_JST))
         if going_apply(r,reading):
             updated+=1
