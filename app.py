@@ -165,11 +165,35 @@ def show_race_odds(card, bets, trio, win):
         st.caption("単勝人気は未取得です")
 
 
-def ranking_table(ranking, top3):
-    table = pd.DataFrame([{"馬番": r["horse_no"], "馬名": r["name"],
-                           "指数": round(100 + 50 * math.tanh(r["score"] / 2), 2),
-                           "騎手": r["jockey"], "斤量": r["weight"], "馬の根拠走数": r["horse_runs"],
-                           "騎手の根拠騎乗数": r["rider_rides"]} for r in ranking])
+def ranking_table(ranking, top3, card, win):
+    """Show win popularity and odds next to each horse's index without changing ranking."""
+    win_values = (win or {}).get("combinations", {})
+    entries = {int(entry["馬番"]): entry for entry in card["entries"]}
+
+    def market_fields(horse_no):
+        entry = entries.get(int(horse_no), {})
+        item = win_values.get(str(horse_no)) or {}
+        popularity = item.get("popularity")
+        odds = item.get("odds")
+        if popularity is None:
+            popularity = entry.get("人気")
+        if odds is None:
+            odds = entry.get("オッズ")
+        return popularity, odds
+
+    rows = []
+    for r in ranking:
+        popularity, odds = market_fields(r["horse_no"])
+        weight = r.get("weight")
+        rows.append({"馬番": r["horse_no"], "馬名": r["name"],
+                     "人気": int(popularity) if popularity is not None else None,
+                     "指数": round(100 + 50 * math.tanh(r["score"] / 2), 2),
+                     "騎手": r["jockey"],
+                     "斤量": f"{float(weight):.1f}" if weight is not None else "—",
+                     "単勝オッズ": float(odds) if odds is not None else None,
+                     "馬の根拠走数": r["horse_runs"],
+                     "騎手の根拠騎乗数": r["rider_rides"]})
+    table = pd.DataFrame(rows)
     return table.style.apply(
         lambda row: ["background-color: #14532d; color: #dcfce7"] * len(row)
         if row["馬番"] in top3 else [""] * len(row), axis=1)
@@ -339,8 +363,12 @@ if cards:
                         paid = received_payout(saved, result)
                         st.write(f"確定買い目の払戻　**{paid:,}円**")
                 st.caption(f"{c['target_going']} ｜ 履歴収録 {through} まで ｜ 指数は100基準の順位用スコア")
-                st.dataframe(ranking_table(ranking, set(result["top3"]) if result else set()),
-                             hide_index=True, column_config={"指数": st.column_config.NumberColumn(format="%.2f")})
+                st.dataframe(ranking_table(ranking, set(result["top3"]) if result else set(), c, win),
+                             hide_index=True, column_config={
+                                 "人気": st.column_config.NumberColumn(format="%d位"),
+                                 "指数": st.column_config.NumberColumn(format="%.2f"),
+                                 "単勝オッズ": st.column_config.NumberColumn(format="%.1f倍"),
+                             })
                 if eligible and timing == "発走前取得" and not saved:
                     predictions.append(dict(race_id=c["netkeiba_race_id"],race_date=day_key,model=VERSION,
                         top4=four,bets=bets,ranking=ranking,
