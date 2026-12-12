@@ -134,7 +134,8 @@ def refresh_race_odds(card, snapshots):
             st.warning(f"{label}の更新に失敗しました。{exc}")
 
 
-def show_race_odds(card, bets, trio, win):
+def show_race_odds(bets, trio, research_only=False):
+    """Display only the selected trio combinations directly above the index table."""
     combinations = (trio or {}).get("combinations", {})
     buy_lines = []
     for combo in bets:
@@ -142,27 +143,10 @@ def show_race_odds(card, bets, trio, win):
         odds = combinations.get(key, {}).get("odds")
         buy_lines.append(f"{key}（{odds:g}倍）" if odds is not None else f"{key}（未取得）")
     if buy_lines:
-        st.write("**買い目の3連複オッズ**　" + " ／ ".join(buy_lines))
+        label = "研究用4頭BOXの3連複オッズ" if research_only else "買い目の3連複オッズ"
+        st.write(f"**{label}**　" + " ／ ".join(buy_lines))
     if trio and trio.get("observed"):
         st.caption(f"3連複取得 {trio['observed'][11:19]} JST ｜ {trio['timing']}")
-    win_values = (win or {}).get("combinations", {})
-    popular = []
-    for entry in card["entries"]:
-        if not entry["active"]:
-            continue
-        number = entry["馬番"]
-        item = win_values.get(str(number), {}) if win else {
-            "popularity": entry.get("人気"), "odds": entry.get("オッズ")}
-        if item.get("popularity") is not None:
-            popular.append((item["popularity"], number, entry["馬名"], item.get("odds")))
-    st.write("**単勝人気順**")
-    if popular:
-        st.write(" ／ ".join(f"{rank}人気 {number}番 {name}" + (f"（{odds:g}倍）" if odds is not None else "")
-                            for rank, number, name, odds in sorted(popular)))
-        if win:
-            st.caption(f"単勝取得 {win['observed'][11:19]} JST ｜ {win['timing']}")
-    else:
-        st.caption("単勝人気は未取得です")
 
 
 def ranking_table(ranking, top3, card, win):
@@ -356,7 +340,9 @@ if cards:
                     if timing == "発走時刻以降・事後参考":
                         label += "（事後参考）"
                     st.write(label+"　"+"・".join(map(str,four)))
-                show_race_odds(c, chosen if saved and saved.get("eligible", True) else bets, trio, win)
+                display_bets = (chosen if saved and saved.get("eligible", True)
+                                else bets if bets else list(itertools.combinations(sorted(four), 3)))
+                show_race_odds(display_bets, trio, research_only=not eligible)
                 if result:
                     show_race_result(c, result)
                     if saved and saved.get("eligible", True):
