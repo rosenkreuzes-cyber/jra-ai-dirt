@@ -435,6 +435,8 @@ if cards:
     automatic_odds.update(staged)
     predictions=[]
     odds_snapshots = st.session_state.setdefault(f"race_odds:{day_key}", {})
+    for rid, snapshots in bundle.get("manual_odds", {}).items():
+        odds_snapshots.setdefault(rid, snapshots)
     rankings_changed = False
     ordered = [(races.race_post_time(card), card) for card in cards]
     ordered.sort(key=lambda item: (item[0] or dt.time.max, item[1]["course"], item[1]["race_no"]))
@@ -492,6 +494,8 @@ if cards:
                 st.caption("発走10分前の単勝・3連複を自動取得済み")
             elif st.button("このレースの単勝・3連複オッズを更新", key=f"refresh_odds:{rid}"):
                 refresh_race_odds(c, odds_snapshots)
+                bundle["manual_odds"] = odds_snapshots
+                rankings_changed = True
             latest = odds_snapshots.get(rid, {})
             trio = automatic.get("trio") or latest.get("trio", c.get("market"))
             win = automatic.get("win") or latest.get("win")
