@@ -13,7 +13,7 @@ MODEL_PATH = Path(__file__).resolve().parent / "models" / "integrated_2026.sqlit
 VERSION = "統合指数2026・公式騎乗DB反映"
 
 
-def score(race, registry):
+def score(race, registry, *, inputs171=None):
     day = str(race["race_date"])
     unconfirmed = [label for label, missing in (
         ("馬場", not race.get("target_going")),
@@ -69,6 +69,10 @@ def score(race, registry):
                              weight=entry["weight"],age=entry["age"],sex=entry["sex"]))
         features = [make_runner_features(row,rows,horses,riders,partners,meta["kernel"],meta["geometry"]) for row in rows]
         logits = predict_logistic(meta["model"],features)
+        if inputs171 is not None:
+            for entry, row, feature, value in zip(entries, rows, features, logits):
+                inputs171.append(dict(feature, horse_no=entry["馬番"], logit=value, age=entry["age"],
+                                      jockey_id=entry.get("jockey_id"), name=entry["馬名"], provider_id=entry["馬ID"]))
     ranking = [dict(horse_no=e["馬番"],name=e["馬名"],jockey=registry.get(e.get("jockey_id")) or e["騎手"],
                     weight=e["weight"],score=value,horse_runs=f["dirt_speed_count"],
                     rider_rides=f["rider_residual_count_all"])

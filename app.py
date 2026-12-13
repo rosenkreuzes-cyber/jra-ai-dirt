@@ -11,6 +11,7 @@ import drive_db_store as store
 import weekly_display_cache as display_cache
 import race_services as races
 from integrated_index import VERSION, score
+from release171 import load_selection
 from wager_policy import trio_wager, wager_exclusion_reasons
 
 st.set_page_config(page_title="JRAダートAI", page_icon="🏇", layout="centered")
@@ -451,6 +452,7 @@ if cards:
             race_label = f":blue[{race_label}　研究対象]"
         # Score once before building the expander, so its collapsed title
         # can reflect the very same four horses shown inside the race.
+        inputs171 = []
         ranking, through, score_error = None, None, None
         try:
             # Previously confirmed forecasts are immutable, including their ranking.
@@ -465,7 +467,7 @@ if cards:
                         raise ValueError("更新未確認のため再採点を保留")
                     if registry is None:
                         registry = load_jockey_registry()
-                    ranking, through = score(c, registry)
+                    ranking, through = score(c, registry, inputs171=inputs171)
                     if result:
                         display_cache.remember_ranking(bundle, c, VERSION, ranking, through)
                         rankings_changed = True
@@ -476,8 +478,7 @@ if cards:
                 if is_purchase_prediction(saved):
                     if confirmed_hit(saved, result):
                         race_label = f"🎯 {race_label}　3連複的中"
-                elif ranking is not None and reference_box_payout(
-                        [r["horse_no"] for r in ranking[:4]], result):
+                elif saved and saved.get("top4") and reference_box_payout(saved["top4"], result):
                     label = "研究用BOX的中" if exclusions else "参考BOX的中"
                     race_label = f"🎯 {race_label}　{label}"
             except (KeyError, TypeError, ValueError) as exc:
@@ -502,10 +503,26 @@ if cards:
             try:
                 if score_error is not None:
                     raise score_error
-                four=[r["horse_no"] for r in ranking[:4]]
                 timing = races.trio_snapshot_kind(dict(c, race_date=day), now())
                 market = trio if timing == "発走前取得" else None
-                bets, unit = trio_wager(four, market) if eligible else ([], 0)
+                if saved:
+                    four, bets, unit = saved["top4"], saved.get("bets", []), saved.get("bet_unit", 0)
+                else:
+                    try:
+                        if result or stale_bundle:
+                            raise ValueError("事前の確定予想なし")
+                        VERSION171, select_live = load_selection()
+                        four, bets, unit = select_live(c, inputs171, through, automatic, now())
+                    except Exception as pending:
+                        st.warning(f"採点保留　{pending}")
+                        if result:
+                            show_race_result(c, result)
+                        st.dataframe(ranking_table(ranking, set(result["top3"]) if result else set(), c, win),
+                                     hide_index=True, column_config={
+                                         "人気": st.column_config.NumberColumn(format="%d位"),
+                                         "指数": st.column_config.NumberColumn(format="%.2f"),
+                                         "単勝オッズ": st.column_config.NumberColumn(format="%.1f倍")})
+                        continue
                 if saved and saved.get("eligible", True):
                     if exclusions:
                         st.caption("以下は保存済みの確定買い目です")
@@ -545,9 +562,11 @@ if cards:
                                  "単勝オッズ": st.column_config.NumberColumn(format="%.1f倍"),
                              })
                 if eligible and timing == "発走前取得" and not saved and not stale_bundle:
-                    predictions.append(dict(race_id=c["netkeiba_race_id"],race_date=day_key,model=VERSION,
+                    predictions.append(dict(race_id=c["netkeiba_race_id"],race_date=day_key,model=VERSION171,acquired_at=automatic["win"]["observed"],
                         top4=four,bets=bets,ranking=ranking,
-                        going=c["target_going"],history_through=through,stake=400 if eligible else 0,
+                        going=c["target_going"],going_source=c.get("going_source"),
+                        going_checked_at=c.get("going_checked_at"),going_observed_at=c.get("going_observed_at"),
+                        history_through=through,stake=400 if eligible else 0,
                         bet_unit=unit if eligible else 0, eligible=eligible,
                         saved_at=now().isoformat(),market=market if market and market["timing"]=="発走前取得" else None,
                         win_market=win if win and win["timing"]=="発走前取得" else None))
