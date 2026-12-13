@@ -155,6 +155,98 @@ def confirmed_hit(prediction, result):
     return received_payout(prediction, result) > 0
 
 
+def reference_box_payout(top4, result):
+    """The displayed four-horse BOX, not a confirmed or actual purchase."""
+    four = tuple(int(n) for n in top4)
+    winners = tuple(int(n) for n in result["top3"])
+    if len(four) != 4 or len(set(four)) != 4 or min(four) < 1:
+        raise ValueError("指数上位4頭が不完全")
+    if len(winners) != 3 or len(set(winners)) != 3 or min(winners) < 1:
+        raise ValueError("確定着順が不完全")
+    payout = int(result["trio_payout_100yen"])
+    if payout <= 0:
+        raise ValueError("3連複払戻が未確定")
+    return payout if set(winners) <= set(four) else 0
+
+
+def cumulative_reference_rows(days, results, score_fn, exclusion_fn, on_progress=None):
+    """Replay all saved result dates using saved cards, not the date selector."""
+    cards_by_id = {}
+    for saved_day, record in days.items():
+        for card in record.get("cards", []):
+            rid = str(card.get("netkeiba_race_id") or "")
+            if rid:
+                cards_by_id[(str(saved_day), rid)] = card
+    rows, skipped = [], []
+    ordered_results = sorted(results.items(),
+                             key=lambda item: (str(item[1].get("race_date") or ""), str(item[0])))
+    for i, (rid, result) in enumerate(ordered_results, 1):
+        race_date = str(result.get("race_date") or "")
+        try:
+            card = cards_by_id.get((race_date, str(rid)))
+            if not card:
+                raise ValueError("保存済み出走表なし")
+            if card.get("race_date") and str(card["race_date"]) != race_date:
+                raise ValueError("開催日不一致")
+            if not card.get("is_dirt_race"):
+                raise ValueError("ダート競走未確認")
+            ranking, _ = score_fn(dict(card, race_date=race_date))
+            four = [r["horse_no"] for r in ranking[:4]]
+            payout = reference_box_payout(four, result)
+            rows.append(dict(race_date=race_date, race_id=str(rid),
+                             race_name=card.get("race_name", str(rid)),
+                             eligible=not exclusion_fn(card), stake=400, payout=payout))
+        except Exception as exc:
+            skipped.append(dict(race_date=race_date, race_id=str(rid), reason=str(exc)))
+        finally:
+            if on_progress:
+                on_progress(i, len(ordered_results))
+    return rows, skipped
+
+
+def cumulative_daily(rows):
+    totals = {}
+    for row in rows:
+        daily = totals.setdefault(row["race_date"], [0, 0, 0, 0])
+        daily[0] += 1
+        daily[1] += int(row["payout"] > 0)
+        daily[2] += row["stake"]
+        daily[3] += row["payout"]
+    running = [0, 0, 0, 0]
+    table = []
+    for race_date, daily in sorted(totals.items()):
+        running = [a+b for a,b in zip(running, daily)]
+        table.append({"開催日": race_date, "当日R": daily[0], "当日的中": daily[1],
+                      "当日回収率": 100*daily[3]/daily[2],
+                      "累積R": running[0], "累積的中": running[1],
+                      "累積的中率": 100*running[1]/running[0],
+                      "累積購入額": running[2], "累積払戻": running[3],
+                      "累積回収率": 100*running[3]/running[2],
+                      "累積損益": running[3]-running[2]})
+    return table
+
+
+def show_cumulative_metrics(rows, heading):
+    st.markdown("**" + heading + "**")
+    if not rows:
+        st.caption("集計対象なし")
+        return
+    count = len(rows)
+    hits = sum(row["payout"] > 0 for row in rows)
+    stake = sum(row["stake"] for row in rows)
+    paid = sum(row["payout"] for row in rows)
+    st.caption(f"{min(row['race_date'] for row in rows)} ～ {max(row['race_date'] for row in rows)}"
+               f" ｜ {count}R・{hits}R的中 ｜ 購入額 {stake:,}円・払戻 {paid:,}円")
+    cols = st.columns(3)
+    cols[0].metric("累積的中率", f"{hits/count:.2%}")
+    cols[1].metric("累積回収率", f"{paid/stake:.2%}")
+    cols[2].metric("累積損益", f"{paid-stake:+,}円")
+    with st.expander(heading + "・開催日別累積推移"):
+        st.dataframe(pd.DataFrame(cumulative_daily(rows)), hide_index=True,
+                     column_config={key: st.column_config.NumberColumn(format="%.2f%%")
+                                    for key in ("当日回収率", "累積的中率", "累積回収率")})
+
+
 def refresh_race_odds(card, snapshots):
     rid = races.trio_race_id(dict(card, race_date=day))
     if not rid or card.get("horse_numbers_unverified"):
@@ -347,8 +439,26 @@ if cards:
         race_label = f"{start_label}　{c['race_name']}"
         if exclusions:
             race_label = f":blue[{race_label}　研究対象]"
-        if confirmed_hit(saved, result):
-            race_label = f"🎯 {race_label}　3連複的中"
+        # Score once before building the expander, so its collapsed title
+        # can reflect the very same four horses shown inside the race.
+        ranking, through, score_error = None, None, None
+        try:
+            if registry is None:
+                raise ValueError("騎手DBの接続を確認してください")
+            ranking, through = score(c, registry)
+        except Exception as exc:
+            score_error = exc
+        if result:
+            try:
+                if is_purchase_prediction(saved):
+                    if confirmed_hit(saved, result):
+                        race_label = f"🎯 {race_label}　3連複的中"
+                elif ranking is not None and reference_box_payout(
+                        [r["horse_no"] for r in ranking[:4]], result):
+                    label = "研究用BOX的中" if exclusions else "参考BOX的中"
+                    race_label = f"🎯 {race_label}　{label}"
+            except (KeyError, TypeError, ValueError) as exc:
+                st.warning(f"{c['race_name']} 的中判定保留：{exc}")
         with race_list.expander(race_label):
             eligible = not exclusions
             if exclusions:
@@ -365,9 +475,8 @@ if cards:
             trio = automatic.get("trio") or latest.get("trio", c.get("market"))
             win = automatic.get("win") or latest.get("win")
             try:
-                if registry is None:
-                    raise ValueError("騎手DBの接続を確認してください")
-                ranking,through=score(c,registry)
+                if score_error is not None:
+                    raise score_error
                 four=[r["horse_no"] for r in ranking[:4]]
                 timing = races.trio_snapshot_kind(dict(c, race_date=day), now())
                 market = trio if timing == "発走前取得" else None
@@ -399,8 +508,10 @@ if cards:
                     if is_purchase_prediction(saved):
                         paid = received_payout(saved, result)
                         st.write(f"確定買い目の払戻　**{paid:,}円**")
-                    elif not saved and eligible:
-                        st.caption("結果取得済み・発走前の確定買い目未確認（長期成績の集計対象外）")
+                    else:
+                        reference_paid = reference_box_payout(four, result)
+                        st.write(f"{'研究用' if not eligible else '参考'}4頭BOXの払戻　"
+                                 f"**{reference_paid:,}円**（事後参考・各100円）")
                 st.caption(f"{c['target_going']} ｜ 履歴収録 {through} まで ｜ 指数は100基準の順位用スコア")
                 st.dataframe(ranking_table(ranking, set(result["top3"]) if result else set(), c, win),
                              hide_index=True, column_config={
@@ -473,14 +584,43 @@ def show_totals():
                f" ｜ 自動確定予想の復元 {recovered_count}R")
     st.caption(f"集計対象 {len(ids)}R ｜ 結果のみ {result_only}R"
                f" ｜ 結果未取得 {prediction_only}R ｜ 購入対象外 {excluded}R")
-    if not ids:
-        st.info("集計できる確定買い目と結果の組み合わせがありません。"
-                "結果のみのレースは発走前の確定保存を確認できていません。")
-        return
-    won = [received_payout(pred[k], results[k]) for k in ids]
-    stake = sum(pred[k].get("stake", 400) for k in ids)
-    st.metric("的中率", f"{sum(bool(x) for x in won)/len(ids):.2%}")
-    st.metric("回収率", f"{sum(won)/stake:.2%}")
-    st.metric("損益", f"{sum(won)-stake:+,}円")
+    st.subheader("長期累積成績（全保存開催日）")
+    st.caption("開催日の選択とは無関係に、保存済みの全日付を集計します。"
+               "参考成績は現行指数の4頭BOX・各100円で再計算したもので、"
+               "発走前の確定買い目とは区別します。")
+    days = store.read_records("integrated_days")
+    reference_rows, skipped = [], []
+    if results:
+        progress = st.progress(0.0, text="全開催日の参考成績を集計中")
+        try:
+            registry = load_jockey_registry()
+            reference_rows, skipped = cumulative_reference_rows(
+                days, results, lambda card: score(card, registry),
+                wager_exclusion_reasons,
+                lambda done, total: progress.progress(done/total,
+                                                     text=f"全開催日を集計 {done}/{total}R"))
+        except Exception as exc:
+            st.warning(f"参考成績を再計算できませんでした。{exc}")
+        finally:
+            progress.empty()
+    show_cumulative_metrics([r for r in reference_rows if r["eligible"]],
+                            "購入対象・累積参考成績（4頭BOX）")
+    show_cumulative_metrics(reference_rows, "全ダート・累積研究成績（4頭BOX）")
+    st.caption(f"保存結果 {len(results)}R ｜ 再計算成功 {len(reference_rows)}R"
+               f" ｜ 未集計 {len(results)-len(reference_rows)}R")
+    if skipped:
+        with st.expander("未集計レースの理由"):
+            st.dataframe(pd.DataFrame(skipped), hide_index=True)
+    confirmed_rows = []
+    for key in ids:
+        try:
+            confirmed_rows.append(dict(race_date=results[key]["race_date"],
+                                       stake=pred[key].get("stake", 400),
+                                       payout=received_payout(pred[key], results[key])))
+        except (KeyError, TypeError, ValueError) as exc:
+            st.warning(f"確定買い目の集計保留 {key}: {exc}")
+    show_cumulative_metrics(confirmed_rows, "発走前確定買い目・累積成績")
+    if not confirmed_rows:
+        st.caption("発走前確定予想は確認できていません。上の参考成績とは混合しません。")
 
 action("長期成績を表示",show_totals)
