@@ -111,7 +111,7 @@ def valid(value, day):
         date = _day(day)
         card_ids = {str(c["netkeiba_race_id"]) for c in value.get("cards", [])}
         settled = bool(card_ids) and card_ids <= set(value.get("results", {}))
-        if date <= current.date() and settled:
+        if date <= current.date() and settled and not value.get("stage_error"):
             next_sat = date + dt.timedelta(days=(5-date.weekday()) % 7 or 7)
             until = dt.datetime.combine(next_sat, dt.time.min, tzinfo=JST)
             return current < max(until, stamp + dt.timedelta(hours=24))
@@ -124,32 +124,41 @@ def load(day, force=False):
     day = str(_day(day))
     local = _read_local(_path(day))
     if not force and valid(local, day):
-        return copy.deepcopy(local), False
+        return copy.deepcopy(local), bool(local.get("stage_error"))
     cloud = None if force else _read_cloud(cloud_name(day))
     if not force and valid(cloud, day):
         _write_local(_path(day), cloud)
-        return copy.deepcopy(cloud), False
+        return copy.deepcopy(cloud), bool(cloud.get("stage_error"))
     try:
         record = store.read_records("integrated_days", race_date=day).get(day, {})
         results = store.read_records("integrated_results", race_date=day)
         predictions = store.read_records("integrated_predictions", race_date=day)
         odds = store.read_records("integrated_t10_odds", race_date=day)
         staged = {}
+        stage_error = False
         bucket = store.setting("ODDS_STAGING_BUCKET")
         if bucket:
-            with store._session() as session:
-                staged = store.load_t10_stage(session, bucket, day)
+            try:
+                with store._session() as session:
+                    staged = store.load_t10_stage(session, bucket, day)
+            except Exception:
+                stage_error = True
+                previous = local if isinstance(local, dict) else cloud
+                staged = (previous or {}).get("staged", {})
         cards = record.get("cards") or [r["card"] for r in staged.values() if r.get("card")]
         value = dict(schema=SCHEMA, day=day, updated_at=now().isoformat(), cards=cards,
                      results=results, predictions=predictions, odds=odds, staged=staged,
-                     rankings={})
+                     stage_error=stage_error, rankings={}, manual_odds={})
         # A refresh retains only cached scores with a matching card/model hash.
         previous = local if isinstance(local, dict) else cloud
         if isinstance(previous, dict):
             value["rankings"] = previous.get("rankings", {})
+            value["manual_odds"] = previous.get("manual_odds", {})
         save(value)
-        return value, False
+        return value, stage_error
     except Exception:
+        if cloud is None:
+            cloud = _read_cloud(cloud_name(day))
         for previous in (local, cloud):
             if isinstance(previous, dict) and previous.get("day") == day and previous.get("cards"):
                 return copy.deepcopy(previous), True
