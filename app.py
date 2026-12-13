@@ -8,6 +8,7 @@ import pandas as pd
 import streamlit as st
 
 import drive_db_store as store
+import weekly_display_cache as display_cache
 import race_services as races
 from integrated_index import VERSION, score
 from wager_policy import trio_wager, wager_exclusion_reasons
@@ -16,8 +17,14 @@ st.set_page_config(page_title="JRAダートAI", page_icon="🏇", layout="center
 st.title("JRAダートAI")
 st.caption(VERSION + " ｜ 3連複・各レース400円")
 now = lambda: dt.datetime.now(races.TRIO_JST)
-day = st.date_input("開催日", value=now().date())
+try:
+    initial_day = dt.date.fromisoformat(st.query_params.get("day", ""))
+except (ValueError, TypeError):
+    initial_day = display_cache.default_day(now().date())
+day = st.date_input("開催日", value=initial_day)
 day_key = day.isoformat()
+if st.query_params.get("day") != day_key:
+    st.query_params["day"] = day_key
 
 
 @cache
@@ -91,6 +98,8 @@ def save_cards(cards):
     st.session_state[f"unsaved:{day_key}"] = True
     store.write_records("integrated_days",[dict(race_id=day_key,race_date=day_key,cards=cards)])
     st.session_state.pop(f"unsaved:{day_key}", None)
+    display_cache.invalidate(day_key)
+    st.session_state[f"refresh:{day_key}"] = True
     st.success(f"Driveへ保存しました（{len(cards)}レース）")
 
 
@@ -340,9 +349,11 @@ def acquire():
         if not recover_saved_going(cards):
             save_cards(cards)
         return
-    existing = store.read_records("integrated_days").get(day_key)
+    existing = store.read_records("integrated_days", race_date=day_key).get(day_key)
     if existing:
         st.session_state[day_key]=existing["cards"]
+        display_cache.invalidate(day_key)
+        st.session_state[f"refresh:{day_key}"] = True
         st.success("Driveから開催データを復元しました")
         recover_saved_going(existing["cards"])
     else:
@@ -354,6 +365,15 @@ def acquire():
 
 
 action("出走表・過去成績を取得", acquire)
+try:
+    bundle, stale_bundle = display_cache.load(day_key, force=st.session_state.pop(f"refresh:{day_key}", False))
+    if not st.session_state.get(f"unsaved:{day_key}"):
+        st.session_state[day_key] = bundle["cards"]
+    if stale_bundle:
+        st.warning("Driveの更新確認ができないため保存済み表示を復元しました。新規確定保存は保留します。")
+except Exception as exc:
+    bundle, stale_bundle = {}, True
+    st.warning(f"開催データの復元保留：{exc}")
 cards=st.session_state.get(day_key,[])
 if cards:
     def update_going():
@@ -375,11 +395,13 @@ if cards:
         else:
             st.info("更新・補完できる馬場情報はありませんでした")
     action("当日のダート馬場を取得・反映",update_going)
-    try:
-        registry=load_jockey_registry()
-    except Exception as exc:
-        st.error(f"騎手DBを読めません。{exc}")
-        registry=None
+    if st.session_state.pop(f"refresh:{day_key}", False):
+        try:
+            bundle, stale_bundle = display_cache.load(day_key, force=True)
+        except Exception as exc:
+            stale_bundle = True
+            st.warning(f"開催データ更新確認保留：{exc}")
+    registry = None
     race_list = st.container()
     prediction_controls = st.container()
 
@@ -395,39 +417,25 @@ if cards:
                 st.warning(f"{card['race_name']}　{exc}")
         if results:
             count = store.write_records("integrated_results", results, overwrite=False)
+            display_cache.invalidate(day_key)
+            st.session_state[f"refresh:{day_key}"] = True
             st.success(f"Driveに結果を新規保存しました（{count}件）")
 
     action("当日の全ダートレース結果を一括取得", save_results)
-    try:
-        saved_results = {key: result for key, result in store.read_records("integrated_results").items()
-                         if result.get("race_date") == day_key}
-    except Exception as exc:
-        st.warning(f"Driveから確定結果を読み込めませんでした。{exc}")
-        saved_results = {}
-    try:
-        saved_predictions = {key: prediction for key, prediction in store.read_records("integrated_predictions").items()
-                             if prediction.get("race_date") == day_key}
-    except Exception as exc:
-        st.warning(f"Driveから確定予想を読み込めませんでした。{exc}")
-        saved_predictions = {}
+    if st.session_state.pop(f"refresh:{day_key}", False):
+        try:
+            bundle, stale_bundle = display_cache.load(day_key, force=True)
+        except Exception as exc:
+            stale_bundle = True
+            st.warning(f"結果の更新確認保留：{exc}")
+    saved_results = bundle.get("results", {})
+    staged = bundle.get("staged", {})
+    saved_predictions = merge_staged_predictions(bundle.get("predictions", {}), staged, day_key)
+    automatic_odds = dict(bundle.get("odds", {}))
+    automatic_odds.update(staged)
     predictions=[]
     odds_snapshots = st.session_state.setdefault(f"race_odds:{day_key}", {})
-    automatic_odds = {}
-    try:
-        automatic_odds = store.read_records("integrated_t10_odds", race_date=day_key)
-    except Exception as exc:
-        st.warning(f"Driveの自動取得オッズを読み込めませんでした。{exc}")
-    bucket = store.setting("ODDS_STAGING_BUCKET")
-    if bucket:
-        try:
-            # Archive may have failed even though T-10 capture succeeded.
-            # Historical days must also read the original staging object.
-            with store._session() as cloud_session:
-                staged = store.load_t10_stage(cloud_session, bucket, day_key)
-            automatic_odds.update(staged)
-            saved_predictions = merge_staged_predictions(saved_predictions, staged, day_key)
-        except Exception as exc:
-            st.warning(f"自動確定予想の一時保存を読み込めませんでした。{exc}")
+    rankings_changed = False
     ordered = [(races.race_post_time(card), card) for card in cards]
     ordered.sort(key=lambda item: (item[0] or dt.time.max, item[1]["course"], item[1]["race_no"]))
     for post_time, c in ordered:
@@ -443,9 +451,22 @@ if cards:
         # can reflect the very same four horses shown inside the race.
         ranking, through, score_error = None, None, None
         try:
-            if registry is None:
-                raise ValueError("騎手DBの接続を確認してください")
-            ranking, through = score(c, registry)
+            # Previously confirmed forecasts are immutable, including their ranking.
+            if saved and saved.get("ranking"):
+                ranking, through = saved["ranking"], saved.get("history_through", "")
+            else:
+                cached = display_cache.cached_ranking(bundle, c, VERSION) if result else None
+                if cached is not None:
+                    ranking, through = cached
+                else:
+                    if stale_bundle:
+                        raise ValueError("更新未確認のため再採点を保留")
+                    if registry is None:
+                        registry = load_jockey_registry()
+                    ranking, through = score(c, registry)
+                    if result:
+                        display_cache.remember_ranking(bundle, c, VERSION, ranking, through)
+                        rankings_changed = True
         except Exception as exc:
             score_error = exc
         if result:
@@ -519,7 +540,7 @@ if cards:
                                  "指数": st.column_config.NumberColumn(format="%.2f"),
                                  "単勝オッズ": st.column_config.NumberColumn(format="%.1f倍"),
                              })
-                if eligible and timing == "発走前取得" and not saved:
+                if eligible and timing == "発走前取得" and not saved and not stale_bundle:
                     predictions.append(dict(race_id=c["netkeiba_race_id"],race_date=day_key,model=VERSION,
                         top4=four,bets=bets,ranking=ranking,
                         going=c["target_going"],history_through=through,stake=400 if eligible else 0,
@@ -530,13 +551,22 @@ if cards:
                 st.warning(f"採点保留　{exc}")
                 if result:
                     show_race_result(c, result)
+    if rankings_changed and bundle.get("day") and not stale_bundle:
+        try:
+            display_cache.save(bundle)
+        except Exception as exc:
+            st.warning(f"表示キャッシュの保存保留：{exc}")
     def lock_predictions():
+        if stale_bundle:
+            raise ValueError("最新データの確認後に確定してください")
         confirmed = now()
         still_open = {c["netkeiba_race_id"] for c in cards
                       if not wager_exclusion_reasons(c)
                       and races.trio_snapshot_kind(dict(c, race_date=day), confirmed) == "発走前取得"}
         pending = [dict(p, saved_at=confirmed.isoformat()) for p in predictions if p["race_id"] in still_open]
         count=store.write_records("integrated_predictions",pending,overwrite=False)
+        display_cache.invalidate(day_key)
+        st.session_state[f"refresh:{day_key}"] = True
         st.success(f"Driveに発走前予想を新規保存しました（{count}件）")
     if predictions:
         with prediction_controls:
