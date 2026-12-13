@@ -111,6 +111,50 @@ def received_payout(prediction, result):
     return 0
 
 
+def staged_prediction(record, rid, race_date):
+    """Recover only the original, demonstrably pre-post automatic prediction."""
+    prediction = record.get("prediction")
+    if not isinstance(prediction, dict):
+        return None
+    if (str(record.get("race_id")) != str(rid)
+            or str(record.get("race_date")) != str(race_date)
+            or str(prediction.get("race_id")) != str(rid)
+            or str(prediction.get("race_date")) != str(race_date)):
+        return None
+    try:
+        confirmed = dt.datetime.fromisoformat(prediction["saved_at"])
+        scheduled = dt.datetime.fromisoformat(record["scheduled_post"])
+        if confirmed.tzinfo is None or scheduled.tzinfo is None:
+            return None
+        if scheduled.date().isoformat() != str(race_date) or confirmed >= scheduled:
+            return None
+    except (KeyError, TypeError, ValueError):
+        return None
+    return prediction
+
+
+def merge_staged_predictions(predictions, staged, race_date):
+    """Never replace an already archived, insert-only confirmed prediction."""
+    merged = dict(predictions)
+    for rid, record in staged.items():
+        if rid not in merged and isinstance(record, dict):
+            prediction = staged_prediction(record, rid, race_date)
+            if prediction is not None:
+                merged[rid] = prediction
+    return merged
+
+
+def is_purchase_prediction(prediction):
+    return bool(prediction and prediction.get("eligible", True)
+                and prediction.get("stake", 400) > 0)
+
+
+def confirmed_hit(prediction, result):
+    if not is_purchase_prediction(prediction) or not result:
+        return False
+    return received_payout(prediction, result) > 0
+
+
 def refresh_race_odds(card, snapshots):
     rid = races.trio_race_id(dict(card, race_date=day))
     if not rid or card.get("horse_numbers_unverified"):
@@ -277,27 +321,35 @@ if cards:
     predictions=[]
     odds_snapshots = st.session_state.setdefault(f"race_odds:{day_key}", {})
     automatic_odds = {}
+    try:
+        automatic_odds = store.read_records("integrated_t10_odds", race_date=day_key)
+    except Exception as exc:
+        st.warning(f"Driveの自動取得オッズを読み込めませんでした。{exc}")
     bucket = store.setting("ODDS_STAGING_BUCKET")
     if bucket:
         try:
-            if day == now().date():
-                with store._session() as cloud_session:
-                    automatic_odds = store.load_t10_stage(cloud_session, bucket, day)
-            else:
-                automatic_odds = store.read_records("integrated_t10_odds", race_date=day_key)
+            # Archive may have failed even though T-10 capture succeeded.
+            # Historical days must also read the original staging object.
+            with store._session() as cloud_session:
+                staged = store.load_t10_stage(cloud_session, bucket, day_key)
+            automatic_odds.update(staged)
+            saved_predictions = merge_staged_predictions(saved_predictions, staged, day_key)
         except Exception as exc:
-            st.warning(f"自動取得オッズを読み込めませんでした。{exc}")
+            st.warning(f"自動確定予想の一時保存を読み込めませんでした。{exc}")
     ordered = [(races.race_post_time(card), card) for card in cards]
     ordered.sort(key=lambda item: (item[0] or dt.time.max, item[1]["course"], item[1]["race_no"]))
     for post_time, c in ordered:
         start_label = post_time.strftime("%H:%M") if post_time is not None else "発走時刻未確認"
         exclusions = wager_exclusion_reasons(c)
+        rid = c["netkeiba_race_id"]
+        result = saved_results.get(rid)
+        saved = saved_predictions.get(rid)
         race_label = f"{start_label}　{c['race_name']}"
         if exclusions:
             race_label = f":blue[{race_label}　研究対象]"
+        if confirmed_hit(saved, result):
+            race_label = f"🎯 {race_label}　3連複的中"
         with race_list.expander(race_label):
-            rid = c["netkeiba_race_id"]
-            result = saved_results.get(rid)
             eligible = not exclusions
             if exclusions:
                 st.info("購入対象外　" + "・".join(exclusions))
@@ -305,7 +357,6 @@ if cards:
             start = dt.datetime.combine(day, post_time, tzinfo=races.TRIO_JST) if post_time is not None else None
             if start is None or automatic.get("scheduled_post") != start.isoformat():
                 automatic = {}
-            saved = saved_predictions.get(rid) or automatic.get("prediction")
             if automatic:
                 st.caption("発走10分前の単勝・3連複を自動取得済み")
             elif st.button("このレースの単勝・3連複オッズを更新", key=f"refresh_odds:{rid}"):
@@ -345,9 +396,11 @@ if cards:
                 show_race_odds(display_bets, trio, research_only=not eligible)
                 if result:
                     show_race_result(c, result)
-                    if saved and saved.get("eligible", True):
+                    if is_purchase_prediction(saved):
                         paid = received_payout(saved, result)
                         st.write(f"確定買い目の払戻　**{paid:,}円**")
+                    elif not saved and eligible:
+                        st.caption("結果取得済み・発走前の確定買い目未確認（長期成績の集計対象外）")
                 st.caption(f"{c['target_going']} ｜ 履歴収録 {through} まで ｜ 指数は100基準の順位用スコア")
                 st.dataframe(ranking_table(ranking, set(result["top3"]) if result else set(), c, win),
                              hide_index=True, column_config={
@@ -380,16 +433,54 @@ if cards:
 
 
 def show_totals():
-    pred=store.read_records("integrated_predictions")
-    results=store.read_records("integrated_results")
-    ids = {key for key in pred.keys() & results.keys() if pred[key].get("eligible", True)}
+    pred = store.read_records("integrated_predictions")
+    results = store.read_records("integrated_results")
+    archived_count = len(pred)
+    recovered_count = 0
+    stage_errors = []
+    # Recover only race dates with a result but no archived prediction.
+    # No post-race rescoring or production DB writes.
+    missing_days = sorted({str(results[rid].get("race_date") or "")
+                           for rid in results.keys() - pred.keys()} - {""})
+    bucket = store.setting("ODDS_STAGING_BUCKET")
+    if missing_days and bucket:
+        try:
+            with store._session() as cloud_session:
+                for race_date in missing_days:
+                    try:
+                        staged = store.load_t10_stage(cloud_session, bucket, race_date)
+                        before = len(pred)
+                        pred = merge_staged_predictions(pred, staged, race_date)
+                        recovered_count += len(pred) - before
+                    except Exception as exc:
+                        stage_errors.append(f"{race_date}: {exc}")
+        except Exception as exc:
+            stage_errors.append(str(exc))
+    elif missing_days:
+        stage_errors.append("自動確定予想の一時保存先が未設定です")
+    if stage_errors:
+        st.warning("一部の自動確定予想を確認できませんでした。"
+                   + " / ".join(stage_errors))
+    ids = {key for key in pred.keys() & results.keys()
+           if is_purchase_prediction(pred[key])
+           and pred[key].get("race_date") == results[key].get("race_date")}
+    result_only = len(results.keys() - pred.keys())
+    prediction_only = sum(is_purchase_prediction(pred[key])
+                          for key in pred.keys() - results.keys())
+    excluded = sum(not is_purchase_prediction(pred[key])
+                   for key in pred.keys() & results.keys())
+    st.caption(f"結果保存 {len(results)}R ｜ Drive確定予想 {archived_count}R"
+               f" ｜ 自動確定予想の復元 {recovered_count}R")
+    st.caption(f"集計対象 {len(ids)}R ｜ 結果のみ {result_only}R"
+               f" ｜ 結果未取得 {prediction_only}R ｜ 購入対象外 {excluded}R")
     if not ids:
-        st.info("確定予想と結果がそろったレースは0件です")
+        st.info("集計できる確定買い目と結果の組み合わせがありません。"
+                "結果のみのレースは発走前の確定保存を確認できていません。")
         return
     won = [received_payout(pred[k], results[k]) for k in ids]
     stake = sum(pred[k].get("stake", 400) for k in ids)
-    st.metric("的中率",f"{sum(bool(x) for x in won)/len(ids):.2%}")
-    st.metric("回収率",f"{sum(won)/stake:.2%}")
-    st.metric("損益",f"{sum(won)-stake:+,}円")
+    st.metric("的中率", f"{sum(bool(x) for x in won)/len(ids):.2%}")
+    st.metric("回収率", f"{sum(won)/stake:.2%}")
+    st.metric("損益", f"{sum(won)-stake:+,}円")
 
 action("長期成績を表示",show_totals)
