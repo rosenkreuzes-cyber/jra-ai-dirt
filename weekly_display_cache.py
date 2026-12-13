@@ -85,7 +85,8 @@ def _write_cloud(name, value):
                 old = session.get(store._bucket_object(bucket, name),
                                   params={"alt": "media", "generation": generation}, timeout=10)
                 old.raise_for_status()
-                if old.json().get("updated_at", "") >= value.get("updated_at", ""):
+                existing = old.json()
+                if (existing.get("updated_at", ""), existing.get("written_at", "")) >= (value.get("updated_at", ""), value.get("written_at", "")):
                     return
             store._bucket_put(session, bucket, name, value,
                               ifGenerationMatch=generation).raise_for_status()
@@ -110,11 +111,11 @@ def valid(value, day):
         date = _day(day)
         card_ids = {str(c["netkeiba_race_id"]) for c in value.get("cards", [])}
         settled = bool(card_ids) and card_ids <= set(value.get("results", {}))
-        if date < current.date() and settled:
+        if date <= current.date() and settled:
             next_sat = date + dt.timedelta(days=(5-date.weekday()) % 7 or 7)
             until = dt.datetime.combine(next_sat, dt.time.min, tzinfo=JST)
             return current < max(until, stamp + dt.timedelta(hours=24))
-        return current - stamp < dt.timedelta(seconds=90)
+        return current - stamp < (dt.timedelta(minutes=10) if date < current.date() else dt.timedelta(seconds=90))
     except (KeyError, ValueError, TypeError):
         return False
 
@@ -156,16 +157,17 @@ def load(day, force=False):
 
 
 def save(value):
+    value["written_at"] = now().isoformat()
     _write_local(_path(value["day"]), value)
     if value.get("cards"):
         _write_cloud(cloud_name(value["day"]), value)
         # Keep latest known date locally and in cloud; never roll it back.
         pointer = _read_local(ROOT/"latest.json") or {}
-        if value["day"] >= pointer.get("day", ""):
+        if value["day"] > pointer.get("day", ""):
             pointer = {"day":value["day"], "updated_at":now().isoformat()}
             _write_local(ROOT/"latest.json", pointer)
             cloud_pointer = _read_cloud("display-cache/v1/latest.json") or {}
-            if value["day"] >= cloud_pointer.get("day", ""):
+            if value["day"] > cloud_pointer.get("day", ""):
                 _write_cloud("display-cache/v1/latest.json", pointer)
 
 
