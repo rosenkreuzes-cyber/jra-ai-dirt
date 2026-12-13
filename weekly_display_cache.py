@@ -111,7 +111,7 @@ def valid(value, day):
         date = _day(day)
         card_ids = {str(c["netkeiba_race_id"]) for c in value.get("cards", [])}
         settled = bool(card_ids) and card_ids <= set(value.get("results", {}))
-        if date <= current.date() and settled and not value.get("stage_error"):
+        if date <= current.date() and settled and value.get("complete_cards") and not value.get("stage_error"):
             next_sat = date + dt.timedelta(days=(5-date.weekday()) % 7 or 7)
             until = dt.datetime.combine(next_sat, dt.time.min, tzinfo=JST)
             return current < max(until, stamp + dt.timedelta(hours=24))
@@ -148,7 +148,7 @@ def load(day, force=False):
         cards = record.get("cards") or [r["card"] for r in staged.values() if r.get("card")]
         value = dict(schema=SCHEMA, day=day, updated_at=now().isoformat(), cards=cards,
                      results=results, predictions=predictions, odds=odds, staged=staged,
-                     stage_error=stage_error, rankings={}, manual_odds={})
+                     stage_error=stage_error, complete_cards=bool(record.get("cards")), rankings={}, manual_odds={})
         # A refresh retains only cached scores with a matching card/model hash.
         previous = local if isinstance(local, dict) else cloud
         if isinstance(previous, dict):
