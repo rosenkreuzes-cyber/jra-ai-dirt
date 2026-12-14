@@ -33,7 +33,7 @@ def _load171():
     return VERSION171, select_live
 
 
-STAGE12_SHA = "c48c7b0411eed7ad1c4ec0f285b6241a59102b81136d9f2633244b95a67198c9"
+STAGE12_SHA = "2bb56670f45d2503b2db8ba334f8c93a5983cd00116a0c0c3a4bd53ea677f801"
 
 
 @lru_cache(maxsize=1)
