@@ -11,8 +11,9 @@ from requests import HTTPError
 
 import drive_db_store as store
 import race_services as races
-from integrated_index import VERSION, MODEL_PATH, score
-from wager_policy import trio_wager, wager_exclusion_reasons
+from integrated_index import MODEL_PATH, score
+from release171 import load_selection
+from wager_policy import wager_exclusion_reasons
 
 MINUTE = dt.timedelta(minutes=1)
 LEAD = 10 * MINUTE
@@ -91,13 +92,15 @@ def capture(day, expected, race_id):
 def make_prediction(record, registry):
     card = record["card"]
     exclusions = wager_exclusion_reasons(card)
-    ranking, through = score(card, registry)
-    top4 = [row["horse_no"] for row in ranking[:4]]
-    bets, unit = trio_wager(top4, record["trio"]) if not exclusions else ([], 0)
+    inputs = []
+    ranking, through = score(card, registry, inputs171=inputs)
+    version, select_live = load_selection()
+    top4, bets, unit = select_live(card, inputs, through, record, now())
     confirmed = now()
     if confirmed >= dt.datetime.fromisoformat(record["scheduled_post"]):
         raise ValueError("発走時刻を過ぎたため確定保留")
-    return dict(race_id=record["race_id"], race_date=record["race_date"], model=VERSION,
+    return dict(race_id=record["race_id"], race_date=record["race_date"], model=version,
+                acquired_at=record["win"]["observed"],
                 top4=top4, ranking=ranking, bets=bets, bet_unit=unit,
                 stake=unit * len(bets), eligible=not exclusions, exclusion_reasons=exclusions,
                 going=card["target_going"], history_through=through,

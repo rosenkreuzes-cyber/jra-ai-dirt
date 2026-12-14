@@ -4,3 +4,11 @@
 !collect_t10_odds.py
 !drive_db_store.py
 !race_services.py
+
+!release171.py
+!stage12.py
+!integrated_index.py
+!live_history.py
+!wager_policy.py
+!research/time_index/rebuild_speed_index.py
+!models/integrated_2026.sqlite

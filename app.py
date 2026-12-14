@@ -530,8 +530,12 @@ if cards:
                     if saved.get("bet_unit") == 400 and len(chosen) == 1:
                         st.write("確定買い目　3連複1点・400円　" + "－".join(map(str, chosen[0])))
                         st.caption("確定時の指数上位4頭　" + "・".join(map(str, saved["top4"])))
+                    elif len({n for t in chosen for n in t}) > 4:
+                        st.write("確定買い目　3連複4点・各100円　" + " ／ ".join("－".join(map(str,t)) for t in chosen))
                     else:
                         st.write("確定買い目　4頭BOX・各100円　" + "・".join(map(str, saved["top4"])))
+                elif eligible and len({n for t in bets for n in t}) > 4:
+                    st.write("3連複4点・各100円　" + " ／ ".join("－".join(map(str,t)) for t in bets))
                 elif eligible and unit == 400:
                     st.write("3連複1点・400円　" + "－".join(map(str, bets[0])))
                     odds = market["combinations"]["-".join(map(str, bets[0]))]["odds"]

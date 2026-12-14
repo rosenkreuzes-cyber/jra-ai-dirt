@@ -1,7 +1,6 @@
 FROM python:3.12-slim
 WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-COPY collect_t10_odds.py drive_db_store.py race_services.py ./
+COPY . .
+RUN --mount=type=secret,id=build_ca PIP_CERT=/etc/ssl/certs/ca-certificates.crt && if [ -f /run/secrets/build_ca ]; then export PIP_CERT=/run/secrets/build_ca; fi && pip install --no-cache-dir -r requirements.txt
 ENV PYTHONUNBUFFERED=1
 ENTRYPOINT ["python", "collect_t10_odds.py"]
