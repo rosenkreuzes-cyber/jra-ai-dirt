@@ -1,5 +1,7 @@
 """One-shot stage12 release gate. No production job/scheduler/Drive writes."""
+import argparse
 import datetime as dt
+import re
 import json
 import subprocess as sp
 import tempfile
@@ -39,6 +41,23 @@ def replace(job, name):
         run("run","jobs","replace",p)
 
 def main():
+    global NAME
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--inspect", action="store_true")
+    parser.add_argument("--resume", metavar="JOB")
+    args = parser.parse_args()
+    if args.inspect:
+        jobs = json.loads(sp.check_output(gc("scheduler","jobs","list","--format=json",location=True),text=True))
+        for j in jobs:
+            print("SCHEDULER",j["name"],j.get("schedule"),j.get("timeZone"),j.get("state"),j.get("httpTarget",{}).get("uri"),flush=True)
+        prod = task(describe("jra-t10-odds"))
+        print("PRODUCTION_IMAGE",prod["containers"][0]["image"],flush=True)
+        print("READ_ONLY_INSPECT_OK",flush=True)
+        return
+    if args.resume:
+        if not re.fullmatch(r"jra-stage12-gate-\d{14}",args.resume):
+            raise ValueError("Unexpected diagnostic job name")
+        NAME = args.resume
     original = Path("cloud_check.py").read_text()
     # The uploaded original audit script is intentionally used, never the four-horse override.
     if "JRA_PDF_CORRECTED_REPLAY_OK" in original:
@@ -93,7 +112,12 @@ finally:
     repo = base.split("@")[0].rsplit(":",1)[0] if ":" in base.split("@")[0].split("/")[-1] else base.split("@")[0]
     image = repo+":stage12-integrated-"+STAMP
     previous = Path("stage12_verified_image.txt")
-    if previous.exists():
+    if args.resume:
+        image = task(describe(NAME))["containers"][0]["image"]
+        if not image.startswith(repo+":stage12-integrated-"):
+            raise RuntimeError("Unexpected resume image")
+        print("REUSE_EXISTING_GATE",NAME,image,flush=True)
+    elif previous.exists():
         proposed = previous.read_text().strip()
         if proposed.startswith(repo+":stage12-integrated-"):
             image = proposed
@@ -115,10 +139,15 @@ finally:
     c["command"] = ["python"]
     c["args"] = ["-c",code]
     t["maxRetries"] = 0
-    replace(template,NAME)
+    if not args.resume:
+        replace(template,NAME)
     result = sp.run(gc("run","jobs","execute",NAME,"--wait"))
-    sp.run(["gcloud","logging","read",
-            f'resource.type="cloud_run_job" AND resource.labels.job_name="{NAME}"',
+    executions = json.loads(read("run","jobs","executions","list","--job",NAME,"--limit=1","--format=json"))
+    execution = executions[0]["metadata"]["name"] if executions else None
+    query = f'resource.type="cloud_run_job" AND resource.labels.job_name="{NAME}"'
+    if execution:
+        query += f' AND labels."run.googleapis.com/execution_name"="{execution}"'
+    sp.run(["gcloud","logging","read",query,
             "--project",PROJECT,"--freshness=2h","--limit=150",
             "--order=asc","--format=value(textPayload)"])
     result.check_returncode()
