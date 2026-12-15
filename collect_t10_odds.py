@@ -64,6 +64,7 @@ def fetch_market(fetch, race_id):
 def capture(day, expected, race_id):
     with races.mobile_browser_session() as http:
         start, page = get_dirt_page(day, race_id, http)
+        checked_at = now()
     if start is None:
         return None, None
     due = start - LEAD
@@ -83,7 +84,14 @@ def capture(day, expected, race_id):
     record = dict(race_id=race_id, race_date=day.isoformat(), scheduled_post=start.isoformat(),
                   target_at=due.isoformat(), win=win, trio=trio)
     try:
-        record["card"] = parse_card(page, day, race_id)
+        card = parse_card(page, day, race_id)
+        if card.get("target_going") and card.get("going_source") and "事後" not in card["going_source"]:
+            if not card.get("going_checked_at"):
+                card["going_checked_at"] = checked_at.isoformat()
+        record["card"] = card
+        for field in ("target_going", "going_source", "going_checked_at", "going_observed_at", "going_source_url"):
+            if field in card:
+                record[field] = card[field]
     except Exception as exc:
         record["prediction_status"] = "出走表確認失敗"
         print(f"出走表の解析失敗 {race_id} {exc}", flush=True)
