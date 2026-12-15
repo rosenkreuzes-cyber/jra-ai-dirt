@@ -9,6 +9,7 @@ import zipfile
 from functools import lru_cache
 
 import drive_db_store as store
+from annual_policy import model_year, version_for, adapt_private171
 
 DIGEST = "ac99fc3b01c58d0d757fc554bca8f35c5df5baa45fdfa2e92d418219e17271d8"
 
@@ -27,6 +28,10 @@ def _load171():
     with zipfile.ZipFile(io.BytesIO(response.content)) as z:
         for name in ("live171.py", "engine171.py", "engine171_models.json", "update_aux171.py", "aux171.sqlite"):
             (folder / name).write_bytes(z.read(name))
+    # Adapt only the year guard of the hash-verified private copy.
+    if str(store.setting("JRA_2027_MODE") or "") == "frozen2026":
+        live = folder / "live171.py"
+        live.write_bytes(adapt_private171(live.read_bytes().decode("utf-8")).encode("utf-8"))
     os.environ["JRA_AUX171"] = str(folder / "aux171.sqlite")
     sys.path.insert(0, str(folder))
     from live171 import VERSION171, select_live
@@ -57,10 +62,14 @@ def _stage12_files():
     return folder
 
 
-def load_selection():
+def load_selection(day=None):
     from functools import partial
     from stage12 import select_stage12
+    if day is not None:
+        model_year(day)
     version, select = _load171()
+    if day is not None:
+        version = version_for(day, version)
     seed = _stage12_files()
     if str(store.setting("JRA_AUTO_AUX") or "0") != "1":
         return f"{version}/split12-{STAGE12_SHA[:12]}", partial(select_stage12, select, seed)
@@ -72,7 +81,8 @@ def load_selection():
         if not models.exists():
             models.write_bytes((seed / "models.json").read_bytes())
     def selected(*args):
-        require_fresh(folder, args[0]["race_date"])
+        model_year(args[0]["race_date"])
+        require_fresh(folder, args[0]["race_date"], args[2])
         with LOCK:
             before = os.environ.get("JRA_AUX171")
             os.environ["JRA_AUX171"] = str(folder / "aux171.sqlite")

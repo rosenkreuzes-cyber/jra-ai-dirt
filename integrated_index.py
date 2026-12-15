@@ -8,6 +8,7 @@ from pathlib import Path
 
 from research.time_index.rebuild_speed_index import compact, make_runner_features, predict_logistic
 from live_history import make_updates
+from annual_policy import model_year
 
 MODEL_PATH = Path(__file__).resolve().parent / "models" / "integrated_2026.sqlite"
 VERSION = "統合指数2026・公式騎乗DB反映"
@@ -27,7 +28,7 @@ def score(race, registry, *, inputs171=None):
         raise ValueError("4頭BOXに必要な出走馬を確認できません")
     with closing(sqlite3.connect(MODEL_PATH.as_uri()+"?mode=ro", uri=True)) as db:
         meta = json.loads(db.execute("SELECT payload FROM meta").fetchone()[0])
-        if int(day[:4]) != meta["year"]:
+        if model_year(day) != meta["year"]:
             raise ValueError(f"{day[:4]}年用の学習済みモデルが必要です")
         def history(kind, key):
             record = db.execute("SELECT payload FROM history WHERE kind=? AND key=?", (kind,key)).fetchone()

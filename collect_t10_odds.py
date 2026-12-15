@@ -13,6 +13,7 @@ import drive_db_store as store
 import race_services as races
 from integrated_index import MODEL_PATH, score
 from release171 import load_selection
+from annual_policy import planned
 from wager_policy import wager_exclusion_reasons
 
 MINUTE = dt.timedelta(minutes=1)
@@ -94,7 +95,7 @@ def make_prediction(record, registry):
     exclusions = wager_exclusion_reasons(card)
     inputs = []
     ranking, through = score(card, registry, inputs171=inputs)
-    version, select_live = load_selection()
+    version, select_live = load_selection(card["race_date"])
     top4, bets, unit = select_live(card, inputs, through, record, now())
     confirmed = now()
     if confirmed >= dt.datetime.fromisoformat(record["scheduled_post"]):
@@ -369,6 +370,8 @@ def main():
     modes.add_argument("--retry-aux-today", action="store_true", help="当日開催終了後の結果・補助履歴再試行")
     args = parser.parse_args()
     if args.retry_aux_today:
+        if not planned(now().date()):
+            print("予定開催日外：再試行なし", flush=True); return
         from refresh_aux import retry_today
         retry_today()
     elif args.refresh_aux:
@@ -385,6 +388,8 @@ def main():
         if repair_pending():
             raise SystemExit("一部の履歴が未補完です。原因を確認し次回再実行してください")
     else:
+        if args.archive_date is None and not planned(now().date()):
+            print("予定開催日外：取得なし", flush=True); return
         run(args.archive_date or now().date(), archive_only=args.archive_date is not None)
 
 

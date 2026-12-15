@@ -200,7 +200,8 @@ def select_stage12(select171, folder, card, rows, through, record, now):
     if sum(win[str(i)]["popularity"] <= 3 for i in original) < 2:
         return original, bets, unit
     day = str(card["race_date"])
-    model = json.loads((folder / "models.json").read_text(encoding="utf-8"))[day[:4]]
+    from annual_policy import model_year
+    model = json.loads((folder / "models.json").read_text(encoding="utf-8"))[str(model_year(day))]
     inputs = []
     for raw in rows:
         r = {k: (math.nan if v is None else v) for k, v in raw.items()}

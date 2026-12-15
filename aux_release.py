@@ -18,6 +18,7 @@ from threading import RLock
 
 import drive_db_store as store
 from aux_history import cutoff, require
+from annual_policy import previous_day
 
 POINTER = 'private171/history/current-2026.json'
 NAMES = ('aux171.sqlite', 'history.sqlite')
@@ -96,12 +97,13 @@ def publish(session,bucket,folder,through,generation,seed171,seed12):
     return p
 
 
-def require_fresh(folder, race_date):
-    # The current collector runs on Sat/Sun. Missing whole race days must not
-    # look fresh merely because the corresponding Drive cards are absent.
-    day=dt.date.fromisoformat(str(race_date)); prev=day-dt.timedelta(days=1)
-    while prev.weekday() not in (5,6): prev-=dt.timedelta(days=1)
+def require_fresh(folder, race_date, base_through=None):
+    # The legacy pointer year denotes the frozen 2026 seed, not the history end year.
+    # Planned holidays and year-end gaps are handled by the shared calendar.
+    day=dt.date.fromisoformat(str(race_date)); prev=previous_day(day)
     for name,table in zip(NAMES,('history','past')):
         with closing(sqlite3.connect((folder/name).resolve().as_uri()+"?mode=ro",uri=True)) as db:
             through=db.execute(f"select max(date) from {table}").fetchone()[0]
         require(through and prev.isoformat()<=through<day.isoformat(), '直前開催日の補助履歴未更新')
+        if day.year == 2027 and base_through is not None:
+            require(str(base_through)==through, '基礎指数と補助履歴の基準日不一致')

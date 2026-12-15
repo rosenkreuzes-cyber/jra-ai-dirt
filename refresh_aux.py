@@ -13,6 +13,7 @@ import release171 as release
 from aux_history import append12, append171, cutoff, require, verify
 from aux_release import pointer, read_blob, extract, check_pins, publish
 from integrated_index import score
+from annual_policy import planned, race_count, model_year
 
 
 def day_cards(day):
@@ -31,7 +32,7 @@ def verify_coverage(day,cards):
     from collect_t10_odds import get_dirt_page
     with races.mobile_browser_session() as http:
         sessions,_=races.mobile_schedule_venues(day,http)
-        ids=[f'{day.year:04d}{races.TRIO_VENUE_CODES[v]}{k:02d}{d:02d}{r:02d}' for v,k,d in sessions for r in range(1,13)]
+        ids=[f'{day.year:04d}{races.TRIO_VENUE_CODES[v]}{k:02d}{d:02d}{r:02d}' for v,k,d in sessions for r in range(1,race_count(day,v)+1)]
         actual=set()
         for rid in ids:
             start,_=get_dirt_page(day,rid,http)
@@ -48,7 +49,7 @@ def dates_to_process(after, through):
     d=dt.date.fromisoformat(after)+dt.timedelta(days=1)
     end=dt.date.fromisoformat(through)
     while d<=end:
-        if d.weekday() in (5,6): days.add(d)
+        if planned(d): days.add(d)
         d+=dt.timedelta(days=1)
     days.add(end)
     return sorted(days)
@@ -57,7 +58,7 @@ def dates_to_process(after, through):
 def refresh(through):
     through=str(through)
     current=dt.datetime.now(races.TRIO_JST)
-    require(through.startswith('2026-'),'2027年モデル未対応')
+    model_year(through)
     require(through<current.date().isoformat() or (through==current.date().isoformat() and current.time()>=dt.time(17,40)),'開催終了前は更新しない')
     bucket=store.setting('ODDS_STAGING_BUCKET'); require(bucket,'GCS未設定')
     with store._session() as session, store.bucket_lock(session,bucket,'locks/jra-aux-history-2026'), tempfile.TemporaryDirectory() as tmp:

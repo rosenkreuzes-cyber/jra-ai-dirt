@@ -12,17 +12,18 @@ import weekly_display_cache as display_cache
 import race_services as races
 from integrated_index import VERSION, score
 from release171 import load_selection
+from annual_policy import version_for
 from wager_policy import trio_wager, wager_exclusion_reasons
 
 st.set_page_config(page_title="JRAダートAI", page_icon="🏇", layout="centered")
 st.title("JRAダートAI")
-st.caption(VERSION + " ｜ 3連複・各レース400円")
 now = lambda: dt.datetime.now(races.TRIO_JST)
 try:
     initial_day = dt.date.fromisoformat(st.query_params.get("day", ""))
 except (ValueError, TypeError):
     initial_day = display_cache.default_day(now().date())
 day = st.date_input("開催日", value=initial_day)
+st.caption(version_for(day, VERSION) + " ｜ 3連複・各レース400円")
 day_key = day.isoformat()
 if st.query_params.get("day") != day_key:
     st.query_params["day"] = day_key
@@ -459,7 +460,7 @@ if cards:
             if saved and saved.get("ranking"):
                 ranking, through = saved["ranking"], saved.get("history_through", "")
             else:
-                cached = display_cache.cached_ranking(bundle, c, VERSION) if result else None
+                cached = display_cache.cached_ranking(bundle, c, version_for(c["race_date"], VERSION)) if result else None
                 if cached is not None:
                     ranking, through = cached
                 else:
@@ -469,7 +470,7 @@ if cards:
                         registry = load_jockey_registry()
                     ranking, through = score(c, registry, inputs171=inputs171)
                     if result:
-                        display_cache.remember_ranking(bundle, c, VERSION, ranking, through)
+                        display_cache.remember_ranking(bundle, c, version_for(c["race_date"], VERSION), ranking, through)
                         rankings_changed = True
         except Exception as exc:
             score_error = exc
@@ -511,7 +512,7 @@ if cards:
                     try:
                         if result or stale_bundle:
                             raise ValueError("事前の確定予想なし")
-                        VERSION171, select_live = load_selection()
+                        VERSION171, select_live = load_selection(c["race_date"])
                         four, bets, unit = select_live(c, inputs171, through, automatic, now())
                     except Exception as pending:
                         st.warning(f"採点保留　{pending}")

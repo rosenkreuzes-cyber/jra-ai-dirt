@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 
 import drive_db_store as store
+from annual_policy import planned, next_day
 
 JST = dt.timezone(dt.timedelta(hours=9))
 ROOT = Path(tempfile.gettempdir()) / "jra_dirt_ai" / "display_v1"
@@ -112,7 +113,8 @@ def valid(value, day):
         card_ids = {str(c["netkeiba_race_id"]) for c in value.get("cards", [])}
         settled = bool(card_ids) and card_ids <= set(value.get("results", {}))
         if date <= current.date() and settled and value.get("complete_cards") and not value.get("stage_error"):
-            next_sat = date + dt.timedelta(days=(5-date.weekday()) % 7 or 7)
+            next_sat = (next_day(date) if date >= dt.date(2026,12,27) and date < dt.date(2027,12,28)
+                        else date + dt.timedelta(days=(5-date.weekday()) % 7 or 7))
             until = dt.datetime.combine(next_sat, dt.time.min, tzinfo=JST)
             return current < max(until, stamp + dt.timedelta(hours=24))
         return current - stamp < (dt.timedelta(minutes=10) if date < current.date() else dt.timedelta(seconds=90))
@@ -191,12 +193,14 @@ def invalidate(day):
 
 
 def default_day(today):
-    if today.weekday() >= 5:
+    rollover = dt.date(2026,12,28) <= today <= dt.date(2027,12,28)
+    if (planned(today) if rollover else today.weekday() >= 5):
         return today
     pointer = _read_local(ROOT/"latest.json") or _read_cloud("display-cache/v1/latest.json") or {}
     try:
         prior = _day(pointer["day"])
-        if 0 <= (today-prior).days <= 6:
+        if (0 <= (today-prior).days <= 6 or
+                (rollover and dt.date(2026,12,27) <= prior < today and today < next_day(prior))):
             return prior
     except (KeyError, ValueError, TypeError):
         pass

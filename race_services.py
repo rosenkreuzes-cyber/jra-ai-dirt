@@ -418,6 +418,7 @@ def mobile_discover_race_ids(target_date, session, min_race=6, max_race=12):
         log.append("候補IDは出走表ページの開催日・レースID照合後に採用")
         return sorted(result), log
 
+    from annual_policy import race_count
     # その他の日もできる限り公式の当日番組表からIDを生成する。
     # スケジュールページが利用できない場合にのみnetkeiba一覧へフォールバックする。
     try:
@@ -425,7 +426,7 @@ def mobile_discover_race_ids(target_date, session, min_race=6, max_race=12):
         result = [
             f"{target_date.year:04d}{TRIO_VENUE_CODES[venue]}{kai:02d}{day:02d}{n:02d}"
             for venue, kai, day in sessions
-            for n in range(min_race, max_race + 1)
+            for n in range(min_race, min(max_race, race_count(target_date, venue)) + 1)
         ]
         log.append(f"JRA公式開催日程: {schedule_url}、{len(sessions)}場、候補{len(result)}件")
         return sorted(set(result)), log
