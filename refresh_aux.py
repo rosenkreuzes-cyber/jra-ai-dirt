@@ -14,6 +14,7 @@ from aux_history import append12, append171, cutoff, require, verify
 from aux_release import pointer, read_blob, extract, check_pins, publish
 from integrated_index import score
 from annual_policy import planned, race_count, model_year
+from official_popularity import Official
 
 
 def day_cards(day):
@@ -55,13 +56,24 @@ def dates_to_process(after, through):
     return sorted(days)
 
 
+def verified_stage12_extra(day, card, resolver, existing=None):
+    """Always recheck equal-odds groups, including previously saved raw facts."""
+    e = existing if existing is not None else races.result_get_stage12(
+        races.race_key(day,card),card,[card])
+    require(e.get("source")=="netkeiba 確定個別成績", "公開確定個別成績の出典不一致")
+    e = resolver.correct(e)
+    if e.get("jra_popularity_source"):
+        print("JRA_AUTO_CHECK_OK", e["race_id"], flush=True)
+    return e
+
+
 def refresh(through):
     through=str(through)
     current=dt.datetime.now(races.TRIO_JST)
     model_year(through)
     require(through<current.date().isoformat() or (through==current.date().isoformat() and current.time()>=dt.time(17,40)),'開催終了前は更新しない')
     bucket=store.setting('ODDS_STAGING_BUCKET'); require(bucket,'GCS未設定')
-    with store._session() as session, store.bucket_lock(session,bucket,'locks/jra-aux-history-2026'), tempfile.TemporaryDirectory() as tmp:
+    with store._session() as session, store.bucket_lock(session,bucket,'locks/jra-aux-history-2026'), tempfile.TemporaryDirectory() as tmp, closing(Official()) as resolver:
         folder=Path(tmp); p,generation=pointer(session,bucket)
         release._load171(); seed=release._stage12_files()
         import engine171
@@ -87,20 +99,19 @@ def refresh(through):
             for rid,card in sorted(cards.items()):
                 verify(card,detail[rid],summaries[rid])
                 if date>cb:
-                    e=extras.get(rid)
-                    if e is None:
-                        e=races.result_get_stage12(races.race_key(day,card),card,[card]); time.sleep(2)
+                    existing=extras.get(rid)
+                    e=verified_stage12_extra(day,card,resolver,existing)
+                    if existing is None:
+                        time.sleep(2)
                         new.append(e)
-                    require(e.get("source")=="netkeiba 確定個別成績", "公開確定個別成績の出典不一致")
                     verify(card,detail[rid],summaries[rid],e); extras[rid]=e
             if new:
-                # Official result facts only, append-only. Never overwrite payout
-                # or settled predictions, and verify stored readback before use.
+                # Only newly verified facts are appended; pre-existing records
+                # are preserved and rechecked in memory before computing history.
                 store.write_records('integrated_stage12_results',new,overwrite=False)
                 readback=store.read_records('integrated_stage12_results',race_date=day)
-                for rid,e in extras.items():
-                    require(readback.get(rid)==e,'Drive個別結果書込み後不一致')
-                extras=readback
+                for e in new:
+                    require(readback.get(e['race_id'])==e,'Drive個別結果書込み後不一致')
             for rid,card in sorted(cards.items()):
                 if date>ca: append171(a,card,detail[rid],summaries[rid],score,engine171)
                 if date>cb: append12(b,card,detail[rid],summaries[rid],extras[rid])
