@@ -64,110 +64,129 @@ def replace(j,name):
         p.chmod(0o600)
         run("run","jobs","replace",p)
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--apply",action="store_true")
-    parser.add_argument("--watch-reviewed-safe",action="store_true")
-    parser.add_argument("--streamlit-ready",action="store_true")
-    args=parser.parse_args()
-    gate=json.loads(Path("stage12_release_gate.json").read_text())
-    image=gate["image"]
-    retry=gate["retry"]
-    diag=gate["diagnostic"]
-    require(re.fullmatch(r"jra-stage12-retry-\d{14}",retry),"Invalid retry job")
-    require(re.fullmatch(r"jra-stage12-gate-\d{14}",diag),"Invalid diagnostic job")
-    require(image.startswith(OLD.split("@")[0]+":stage12-integrated-"),"Invalid image")
-    prod=job(MAIN)
-    old=task(prod)["containers"][0]
-    require(old["image"]==OLD,"Production changed since review; stop")
-    dc=task(job(diag))["containers"][0]
-    rc=task(job(retry))["containers"][0]
-    require(dc["image"]==rc["image"]==image,"Candidate mismatch")
-    require(rc.get("args")==["--retry-aux-today"],"Retry command mismatch")
-    require(task(prod).get("serviceAccountName")==task(job(retry)).get("serviceAccountName"),
-            "Retry identity mismatch")
-    env={x["name"]:x.get("value") for x in rc.get("env",[])}
-    require(env.get("JRA_AUTO_AUX")=="1" and env.get("JRA_2027_MODE")=="frozen2026","Retry flags missing")
-    releases=json.loads(get("run","jobs","executions","list","--job",diag,"--limit=10","--format=json"))
+WATCH_OLD=OLD.split("@")[0]+"@sha256:8da19e42ce3ab9d561e48a1851a39fa1deab68d9d09ee402d82027f0ae1df22f"
+COLLECTOR=OLD.split("@")[0]+"@sha256:744efd1586e5cb252abe7d740064c6ba10a3598c62d43747f05e0db119e4bd00"
+WATCH_NEW=OLD.split("@")[0]+"@sha256:498aedf3178f3f2492e12707a793d80f0127523986d8e3cc178e0a02579a40a4"
+WATCH_DAY="jra-171-watch-weekend"
+WATCH_FINAL="jra-171-watch-retention"
+SCHEDULES={MORNING:("20 8 * * SAT,SUN","20 8 * * *",MAIN),
+           WATCH_DAY:("*/5 8-18 * * SAT,SUN","*/5 8-18 * * *",WATCH),
+           WATCH_FINAL:("20 12 * * MON-FRI","45,50,55 21 * * *",WATCH)}
+FLAGS="JRA_AUTO_AUX=1,JRA_2027_MODE=frozen2026"
+
+def container(j):
+    return task(j)["containers"][0]
+
+def success(name):
+    rows=json.loads(get("run","jobs","executions","list","--job",name,"--limit=10","--format=json"))
     require(any(any(c.get("type")=="Completed" and c.get("status")=="True"
-                    for c in e.get("status",{}).get("conditions",[])) for e in releases),
-            "No successful diagnostic execution")
-    image_pin=pin(image)
-    ss=scheds()
-    morning=ss[MORNING]
-    h=morning["httpTarget"]
-    require(h["uri"]==URI+MAIN+":run" and h.get("httpMethod")=="POST","Morning target changed")
-    require(morning.get("schedule")=="20 8 * * SAT,SUN" and morning.get("timeZone")=="Asia/Tokyo"
-            and morning.get("state")=="ENABLED","Morning schedule changed")
-    oauth=h.get("oauthToken",{})
+                    for c in e.get("status",{}).get("conditions",[])) for e in rows),
+            "No successful diagnostic: "+name)
+
+def restore(backup):
+    jobs={n:yaml.safe_load((backup/(n+".yaml")).read_text())
+          for n in (MAIN,WATCH,(backup/"retry-name.txt").read_text().strip())}
+    before=json.loads((backup/"schedulers.json").read_text())
+    failures=[]
+    def attempt(fn,*a,**kw):
+        try:fn(*a,**kw)
+        except Exception as e:failures.append(type(e).__name__)
+    if RETRY_SCHED in scheds():
+        attempt(run,"scheduler","jobs","pause",RETRY_SCHED,scheduler=True)
+        attempt(run,"scheduler","jobs","delete",RETRY_SCHED,scheduler=True)
+    for n in SCHEDULES:
+        attempt(run,"scheduler","jobs","pause",n,scheduler=True)
+    for n,j in jobs.items():attempt(replace,j,n)
+    for n in SCHEDULES:
+        attempt(run,"scheduler","jobs","update","http",n,"--schedule",before[n]["schedule"],
+                "--time-zone",before[n]["timeZone"],scheduler=True)
+    if not failures:
+        for n in SCHEDULES:
+            attempt(run,"scheduler","jobs","resume",n,scheduler=True)
+    require(not failures,"ROLLBACK_INCOMPLETE: "+str(backup)+" "+str(failures))
+    print("ROLLBACK_OK",str(backup),flush=True)
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--apply",action="store_true")
+    parser.add_argument("--streamlit-ready",action="store_true")
+    parser.add_argument("--rollback",type=Path)
+    args=parser.parse_args()
+    if args.rollback:
+        require(not args.apply,"Choose apply or rollback")
+        restore(args.rollback)
+        return
+    oldgate=json.loads(Path("stage12_release_gate.json").read_text())
+    gate=json.loads(Path("stage12_watch_gate.json").read_text())
+    retry=gate["retry"];diag=gate["diagnostic"]
+    require(re.fullmatch(r"jra-stage12-retry-\d{14}",retry) and retry==oldgate["retry"],"Retry mismatch")
+    require(re.fullmatch(r"jra-stage12-watch-replay-\d{14}",diag),"Invalid watch diagnostic")
+    require(gate["collector"]==COLLECTOR and gate["watch"]==WATCH_NEW,"Unverified image")
+    jobs={n:job(n) for n in (MAIN,WATCH,retry)}
+    require(container(jobs[MAIN])["image"]==OLD,"Main changed")
+    require(container(jobs[WATCH])["image"]==WATCH_OLD,"Watch changed")
+    require(container(jobs[retry])["image"] in (oldgate["image"],pin(oldgate["image"])),"Retry changed")
+    require(container(jobs[retry]).get("args")==["--retry-aux-today"],"Retry command")
+    require(task(jobs[MAIN]).get("serviceAccountName")==task(jobs[retry]).get("serviceAccountName"),"Retry identity")
+    require(container(job(diag))["image"]==WATCH_NEW,"Watch diagnostic digest")
+    success(diag);success(oldgate["diagnostic"])
+    before=scheds()
+    require(RETRY_SCHED not in before,"Retry scheduler exists")
+    for n,(old,new,target) in SCHEDULES.items():
+        j=before[n]; h=j["httpTarget"]
+        require(j["schedule"]==old and j["timeZone"]=="Asia/Tokyo" and j["state"]=="ENABLED","Scheduler changed: "+n)
+        require(h["uri"]==URI+target+":run" and h["httpMethod"]=="POST","Scheduler target changed: "+n)
+        print("SCHEDULER_PLAN",n,old,"=>",new,flush=True)
+    oauth=before[MORNING]["httpTarget"].get("oauthToken",{})
     sa=oauth.get("serviceAccountEmail")
+    require(sa,"Morning OAuth identity missing")
     scope=oauth.get("scope") or "https://www.googleapis.com/auth/cloud-platform"
-    require(sa,"Existing OAuth scheduler identity unavailable")
-    require(RETRY_SCHED not in ss,"Retry schedule already exists; inspect before changing")
-    print("CANDIDATE_PIN",image_pin,flush=True)
-    print("MORNING_CURRENT",morning["schedule"],morning["timeZone"],flush=True)
+    print("VERIFIED_COLLECTOR",COLLECTOR,flush=True)
+    print("VERIFIED_WATCH",WATCH_NEW,flush=True)
     print("RETRY_PLAN",retry,"0 19,21 * * *",flush=True)
-    print("WATCH_UNCHANGED",WATCH,flush=True)
     if not args.apply:
         print("READ_ONLY_PREFLIGHT_OK",flush=True)
         return
-    require(args.watch_reviewed_safe and args.streamlit_ready,
-            "Review watch writes and confirm deployed Streamlit before activation")
+    require(args.streamlit_ready,"Confirm Streamlit secrets and coordinated main deployment first")
     now=dt.datetime.now(ZoneInfo("Asia/Tokyo"))
-    require(now.weekday()<5 and now.hour>=22 or now.weekday()<5 and now.hour<7,
-            "Cutover outside racing hours only; review holiday calendar")
-    for n in (MAIN,WATCH,retry):
-        no_active(n)
+    require(now.hour>=22 or now.hour<7,"Cutover only outside scheduler windows")
+    for n in jobs:no_active(n)
     backup=Path.home()/("stage12_rollback_"+now.strftime("%Y%m%d%H%M%S"))
     backup.mkdir(mode=0o700)
-    for n,data in (("production.yaml",prod),("morning.json",morning),("retry.yaml",job(retry))):
-        p=backup/n
-        p.write_text(yaml.safe_dump(data))
-        p.chmod(0o600)
+    def save(name,data):
+        p=backup/name;p.write_text(data);p.chmod(0o600)
+    for n,j in jobs.items():save(n+".yaml",yaml.safe_dump(j))
+    save("retry-name.txt",retry)
+    save("schedulers.json",json.dumps({n:before[n] for n in SCHEDULES}))
     print("ROLLBACK_BACKUP",backup,flush=True)
-    paused=False
-    changed=False
-    created=False
     try:
-        run("scheduler","jobs","pause",MORNING,scheduler=True)
-        paused=True
-        no_active(MAIN)
-        # Pin both images; preserve existing secrets and every unrelated env var.
-        run("run","jobs","update",retry,"--image",image_pin)
-        run("run","jobs","update",MAIN,"--image",image_pin,
-            "--update-env-vars","JRA_AUTO_AUX=1,JRA_2027_MODE=frozen2026")
-        changed=True
-        run("run","jobs","add-iam-policy-binding",retry,
-            "--member","serviceAccount:"+sa,"--role","roles/run.invoker")
-        run("scheduler","jobs","update","http",MORNING,
-            "--schedule","20 8 * * *","--time-zone","Asia/Tokyo",scheduler=True)
-        run("scheduler","jobs","create","http",RETRY_SCHED,
-            "--schedule","0 19,21 * * *","--time-zone","Asia/Tokyo",
-            "--uri",URI+retry+":run","--http-method","POST",
+        for n in SCHEDULES:run("scheduler","jobs","pause",n,scheduler=True)
+        for n in jobs:no_active(n)
+        for n,image in ((MAIN,COLLECTOR),(WATCH,WATCH_NEW),(retry,COLLECTOR)):
+            run("run","jobs","update",n,"--image",image,"--update-env-vars",FLAGS)
+        # Bind only the existing scheduler's identity to the unscheduled retry job.
+        run("run","jobs","add-iam-policy-binding",retry,"--member","serviceAccount:"+sa,"--role","roles/run.invoker")
+        for n,(_,schedule,_) in SCHEDULES.items():
+            run("scheduler","jobs","update","http",n,"--schedule",schedule,"--time-zone","Asia/Tokyo",scheduler=True)
+        run("scheduler","jobs","create","http",RETRY_SCHED,"--schedule","0 19,21 * * *",
+            "--time-zone","Asia/Tokyo","--uri",URI+retry+":run","--http-method","POST",
             "--oauth-service-account-email",sa,"--oauth-token-scope",scope,
             "--headers","Content-Type=application/json","--message-body","{}",
             "--max-retry-attempts","0",scheduler=True)
-        created=True
-        require(task(job(MAIN))["containers"][0]["image"]==image_pin,"Main image readback failed")
-        require(task(job(retry))["containers"][0]["image"]==image_pin,"Retry image readback failed")
-        run("scheduler","jobs","resume",MORNING,scheduler=True)
+        for n,image in ((MAIN,COLLECTOR),(WATCH,WATCH_NEW),(retry,COLLECTOR)):
+            c=container(job(n));require(c["image"]==image,"Image readback "+n)
+            env={x["name"]:x.get("value") for x in c.get("env",[])}
+            require(env.get("JRA_AUTO_AUX")=="1" and env.get("JRA_2027_MODE")=="frozen2026","Flag readback "+n)
+        for n in SCHEDULES:run("scheduler","jobs","resume",n,scheduler=True)
         final=scheds()
-        require(final[MORNING]["state"]=="ENABLED" and final[MORNING]["schedule"]=="20 8 * * *"
-                and final[RETRY_SCHED]["state"]=="ENABLED"
-                and final[RETRY_SCHED]["schedule"]=="0 19,21 * * *","Scheduler readback failed")
+        for n,(_,schedule,target) in SCHEDULES.items():
+            j=final[n];require(j["state"]=="ENABLED" and j["schedule"]==schedule and j["httpTarget"]["uri"]==URI+target+":run","Schedule readback "+n)
+        j=final[RETRY_SCHED]
+        require(j["state"]=="ENABLED" and j["schedule"]=="0 19,21 * * *" and j["httpTarget"]["uri"]==URI+retry+":run","Retry readback")
         print("CLOUD_RUN_SCHEDULER_CUTOVER_OK",flush=True)
     except BaseException:
-        print("CUTOVER_FAILED: attempting rollback; backup",backup,flush=True)
-        try:
-            if RETRY_SCHED in scheds():
-                run("scheduler","jobs","delete",RETRY_SCHED,scheduler=True)
-            replace(prod,MAIN)
-            run("scheduler","jobs","update","http",MORNING,
-                "--schedule",morning["schedule"],"--time-zone",morning["timeZone"],scheduler=True)
-            run("scheduler","jobs","resume",MORNING,scheduler=True)
-            print("ROLLBACK_MAIN_OK",flush=True)
-        except Exception as e:
-            print("ROLLBACK_INCOMPLETE",type(e).__name__,"inspect backup",backup,flush=True)
+        print("CUTOVER_FAILED; restoring",backup,flush=True)
+        restore(backup)
         raise
 
 if __name__=="__main__":
