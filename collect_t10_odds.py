@@ -331,6 +331,9 @@ def run(day, archive_only=False):
                                     race_date=day.isoformat(), cards=list(cards.values()))], overwrite=False)
         finally:
             collect_results(day, cards)
+            if str(store.setting("JRA_AUTO_AUX") or "0") == "1":
+                from refresh_aux import refresh
+                refresh(day)
 
 
 def audit_history(days):
@@ -362,8 +365,16 @@ def main():
                        help="過去の保存済み出走表を照合し不足する全馬・騎手結果をDriveへ一括補完")
     modes.add_argument("--drive-write-preflight", action="store_true",
                        help="サービスアカウントのDrive更新権限・容量・DB整合性を読み取り専用診断")
+    modes.add_argument("--refresh-aux", type=dt.date.fromisoformat, help="開催終了後の両補助履歴を一括更新")
+    modes.add_argument("--retry-aux-today", action="store_true", help="当日開催終了後の結果・補助履歴再試行")
     args = parser.parse_args()
-    if args.backfill_results:
+    if args.retry_aux_today:
+        from refresh_aux import retry_today
+        retry_today()
+    elif args.refresh_aux:
+        from refresh_aux import refresh
+        refresh(args.refresh_aux)
+    elif args.backfill_results:
         for day in sorted(set(args.backfill_results)):
             backfill_results(day)
     elif args.audit_history:

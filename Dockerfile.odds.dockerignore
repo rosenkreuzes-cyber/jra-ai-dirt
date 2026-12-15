@@ -12,3 +12,7 @@
 !wager_policy.py
 !research/time_index/rebuild_speed_index.py
 !models/integrated_2026.sqlite
+
+!aux_history.py
+!aux_release.py
+!refresh_aux.py

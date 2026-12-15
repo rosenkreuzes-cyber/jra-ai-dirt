@@ -61,4 +61,26 @@ def load_selection():
     from functools import partial
     from stage12 import select_stage12
     version, select = _load171()
-    return f"{version}/split12-{STAGE12_SHA[:12]}", partial(select_stage12, select, _stage12_files())
+    seed = _stage12_files()
+    if str(store.setting("JRA_AUTO_AUX") or "0") != "1":
+        return f"{version}/split12-{STAGE12_SHA[:12]}", partial(select_stage12, select, seed)
+    from aux_release import current_folder, require_fresh, LOCK
+    folder = current_folder(DIGEST, STAGE12_SHA)
+    # Models are immutable and hash-pinned; only the two history databases vary.
+    with LOCK:
+        models = folder / "models.json"
+        if not models.exists():
+            models.write_bytes((seed / "models.json").read_bytes())
+    def selected(*args):
+        require_fresh(folder, args[0]["race_date"])
+        with LOCK:
+            before = os.environ.get("JRA_AUX171")
+            os.environ["JRA_AUX171"] = str(folder / "aux171.sqlite")
+            try:
+                return select_stage12(select, folder, *args)
+            finally:
+                if before is None:
+                    os.environ.pop("JRA_AUX171", None)
+                else:
+                    os.environ["JRA_AUX171"] = before
+    return f"{version}/split12-{STAGE12_SHA[:12]}", selected

@@ -39,7 +39,7 @@ _CACHED_META = None
 _CACHED_PATH = None
 RECORD_KINDS = {"predictions", "results", "snapshots", "integrated_predictions",
                 "integrated_results", "integrated_days", "integrated_t10_odds",
-                "integrated_runner_results"}
+                "integrated_runner_results", "integrated_stage12_results"}
 
 
 def setting(name):

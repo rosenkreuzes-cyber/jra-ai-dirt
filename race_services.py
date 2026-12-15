@@ -1422,6 +1422,75 @@ def result_parse_runner_details(soup, card, top3):
     return runners
 
 
+def result_parse_stage12_details(soup, card, top3):
+    """Strict final-result enrichment; never use the pre-race odds table."""
+    from research.time_index.rebuild_speed_index import compact
+    runners = result_parse_runner_details(soup, card, top3)
+    table = soup.select_one("table#All_Result_Table")
+    aliases = {"no": ("馬番",), "pop": ("人気", "単勝人気"),
+               "odds": ("単勝オッズ", "単勝"), "kick": ("後3F", "上がり3F", "上り3F"),
+               "passing": ("コーナー通過順", "通過順", "通過順位")}
+    columns = None
+    extra = {}
+    for tr in table.find_all("tr"):
+        cells = tr.find_all(["th", "td"], recursive=False)
+        names = [compact(c.get_text(" ", strip=True)) for c in cells]
+        if "着順" in names and "馬番" in names:
+            columns = {k: next((i for i, name in enumerate(names) if name in v), None)
+                       for k, v in aliases.items()}
+            if any(i is None for i in columns.values()):
+                raise ValueError("第12段階の確定成績列不足")
+            continue
+        if not columns or len(names) <= max(columns.values()):
+            continue
+        no = names[columns["no"]]
+        if not re.fullmatch(r"[1-9]|1[0-8]", no):
+            continue
+        no = int(no)
+        if no in extra:
+            raise ValueError("第12段階馬番重複")
+        extra[no] = {k: names[i] for k, i in columns.items() if k != "no"}
+    if set(extra) != {r["horse_no"] for r in runners}:
+        raise ValueError("第12段階全馬結果不足")
+    for r in runners:
+        if not r["started"]:
+            continue
+        e = extra[r["horse_no"]]
+        if not re.fullmatch(r"[1-9]|1[0-8]", e["pop"]) or not re.fullmatch(r"\d+(?:\.\d+)?", e["odds"]):
+            raise ValueError("確定単勝人気・オッズ不足")
+        passing = e["passing"]
+        if passing and not re.fullmatch(r"\d{1,2}(?:-\d{1,2}){1,3}", passing):
+            if passing not in {"-", "--", "—"}:
+                raise ValueError("個別通過順位の書式不明")
+            passing = ""
+        kick = e["kick"]
+        if kick in {"", "-", "--", "—"}:
+            kick = None
+        elif re.fullmatch(r"\d{2}\.\d", kick):
+            kick = float(kick)
+        else:
+            raise ValueError("個別上がり3Fの書式不明")
+        if r["finish"] is not None and (kick is None or not passing):
+            raise ValueError("完走馬の個別成績不足")
+        r.update(final_popularity=int(e["pop"]), final_odds=float(e["odds"]),
+                 last3f=kick, passing=passing or None)
+    return runners
+
+
+def result_get_stage12(key, card, races):
+    soup, rid, day, venue, url = _validated_result_page(key, card, races)
+    top3, payout = result_parse_public(soup)
+    surface, distance, _ = mobile_race_surface(soup)
+    going = going_netkeiba_card(soup)
+    if surface != "ダート" or distance != card["target_distance"] or not going:
+        raise ValueError("第12段階の確定条件不一致")
+    return dict(race_id=rid, race_date=day.isoformat(), venue=venue, distance=distance,
+                going=going, top3=top3, trio_payout_100yen=payout,
+                runners=result_parse_stage12_details(soup, card, top3),
+                source="netkeiba 確定個別成績", source_url=url,
+                fetched_at_utc=datetime.datetime.now(datetime.timezone.utc).isoformat())
+
+
 def result_get_public_with_runners(key, prediction, races):
     """Fetch one validated page; preserve the settled-bet result if details fail."""
     soup, rid, day, venue, url = _validated_result_page(key, prediction, races)
