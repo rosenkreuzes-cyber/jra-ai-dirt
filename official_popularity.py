@@ -40,9 +40,12 @@ class Official:
             if token is not None and not TOKEN.fullmatch(token):
                 raise ValueError("invalid JRA navigation token")
             time.sleep(1)
-            r = self.http.get(MENU if token is None else RESULT,
-                              params=None if token is None else {"CNAME": token},
-                              timeout=30)
+            if token is None:
+                r = self.http.get(MENU, timeout=30)
+            elif token.startswith("pw01sde"):
+                r = self.http.get(RESULT, params={"CNAME": token}, timeout=30)
+            else:
+                r = self.http.post(RESULT, data={"cname": token}, timeout=30)
             r.raise_for_status()
             if not r.url.startswith("https://www.jra.go.jp/"):
                 raise ValueError("unexpected JRA redirect")
@@ -55,30 +58,42 @@ class Official:
             raise ValueError("invalid race key")
         base = rid[4:6]+rid[:4]+rid[6:10]
         stamp = d.strftime("%Y%m%d")
-        meeting = re.compile(r"pw01srl\d{2}"+base+stamp+r"/[0-9A-Fa-f]{2}")
+        # Meeting links may include a race placeholder (00), or carry
+        # other navigation fields ahead of the actual meeting identifier.
+        meeting = re.compile(r"pw01srl[0-9A-Za-z]*"+base+r"(?:00)?"+stamp+r"/[0-9A-Fa-f]{2}")
         race = re.compile(r"pw01sde\d{2}"+base+rid[10:]+stamp+r"/[0-9A-Fa-f]{2}")
+        def find_race(page, label):
+            links = tokens(page)
+            direct = [x for x in links if race.fullmatch(x)]
+            if direct:
+                return direct[0]
+            meetings = [x for x in links if meeting.fullmatch(x)]
+            for m in meetings:
+                matches = [x for x in tokens(self.page(m)) if race.fullmatch(x)]
+                if matches:
+                    return matches[0]
+            print("JRA_NAV_MISS", label, rid,
+                  [x for x in links if x.startswith("pw01srl")][:40], flush=True)
+            return None
         menu = tokens(self.page())
-        roots = [x for x in menu if x.startswith("pw01sli")]
-        for root in roots:
-            found = [x for x in tokens(self.page(root)) if meeting.fullmatch(x)]
+        for root in [x for x in menu if x.startswith("pw01sli")]:
+            found = find_race(self.page(root), "recent")
             if found:
-                m = unique(found, "meeting")
-                return unique([x for x in tokens(self.page(m)) if race.fullmatch(x)], "race")
-        # Past-results calendar: use the published month's own parameter mapping.
+                return found
+        # Past-results calendar, using the month's own published parameter.
         for root in [x for x in menu if x.startswith("pw01skl")]:
             cal = self.page(root)
             mm = d.strftime("%y%m")
             month = d.strftime("%Y%m")
-            scripts = " ".join(x.get_text() for x in cal.find_all("script"))
+            scripts = " ".join(str(x) for x in cal.find_all("script"))
             codes = re.findall(r'objParam\s*\[\s*["\']'+mm+r'["\']\s*\]\s*=\s*["\']([0-9A-Fa-f]{2})["\']', scripts)
             links = [x for x in tokens(cal) if x.startswith("pw01skl") and month in x]
             if not links and codes:
                 links = ["pw01skl10"+month+"/"+unique(codes, "calendar month")]
             for link in links:
-                found = [x for x in tokens(self.page(link)) if meeting.fullmatch(x)]
+                found = find_race(self.page(link), "archive")
                 if found:
-                    m = unique(found, "archived meeting")
-                    return unique([x for x in tokens(self.page(m)) if race.fullmatch(x)], "archived race")
+                    return found
         raise ValueError("JRA published meeting link not found: "+rid)
     def correct(self, extra):
         runners = [r for r in extra["runners"] if r["started"]]
