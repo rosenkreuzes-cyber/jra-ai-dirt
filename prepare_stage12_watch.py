@@ -11,7 +11,7 @@ REGION="asia-northeast1"
 REPO=f"{REGION}-docker.pkg.dev/{PROJECT}/jra-odds/collector"
 BASE=REPO+"@sha256:b1d08ea5c4c4cef89426e4dd528ebf6146d5c1bcbf81df4770dd009870ecb098"
 WATCH=REPO+"@sha256:8da19e42ce3ab9d561e48a1851a39fa1deab68d9d09ee402d82027f0ae1df22f"
-COMMIT="d39593bf78cbeebbb2f0fa8c897d1191163ae946"
+COMMIT="f8e69c4087d7fc0acfe2185e9d4168bce35656c4"
 STAMP=dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S")
 
 def gc(*args,regional=True):
@@ -61,8 +61,25 @@ import sqlite3
 import tempfile
 from pathlib import Path
 from contextlib import closing
-from watch_stage12_support import audit_folder,retention_days
+from watch_stage12_support import audit_folder,retention_days,patch_basic_model_gate,expected_model
 from annual_policy import planned
+from unittest.mock import patch
+from types import SimpleNamespace
+import sys
+fake=SimpleNamespace(_load171=lambda:("171.34-2026-frozen",None),STAGE12_SHA="2bb56670f45d"+"0"*52)
+with patch.dict(sys.modules,{"release171":fake}),patch.dict("os.environ",{"JRA_AUTO_AUX":"1","JRA_2027_MODE":"frozen2026"}):
+    for d,expected in (("2026-12-19","171.34-2026-frozen/split12-2bb56670f45d"),("2027-01-04","171.34-2026-frozen/2027-frozen2026/split12-2bb56670f45d")):
+        assert expected_model(d)==expected
+        source="def basic(p):\\n    return p.get('model') == '171.34-2026-frozen'\\n"
+        ns={"day":d,"stage12_watch":SimpleNamespace(expected_model=expected_model)}
+        exec(patch_basic_model_gate(source),ns)
+        assert ns["basic"]({"model":expected})
+        assert not ns["basic"]({"model":"171.34-2026-frozen"})
+    try:
+        patch_basic_model_gate("def basic(p):\\n    return p.get('other') == '171.34-2026-frozen'\\n")
+    except ValueError:pass
+    else:raise AssertionError("unknown model gate accepted")
+print("WATCH_BASIC_MODEL_TEST_OK")
 assert planned("2027-01-04") and planned("2027-01-05")
 assert not planned("2027-01-02")
 assert [str(x) for x in retention_days("2027-01-06")]==["2027-01-05","2027-01-04"]
