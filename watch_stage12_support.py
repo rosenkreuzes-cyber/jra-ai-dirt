@@ -76,6 +76,45 @@ def retention_days(day):
     first=previous_day(day)
     return (first,previous_day(first))
 
+def expected_model(day):
+    """Exactly the same year/version identifier as the production selector."""
+    import release171 as release
+    model_year(day)
+    version, _ = release._load171()
+    return f"{version_for(day,version)}/split12-{release.STAGE12_SHA[:12]}"
+
+
+def patch_basic_model_gate(source):
+    """Change only equality checks on the model field in the old basic audit."""
+    import ast
+    tree=ast.parse(source)
+    basic=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="basic"]
+    require(len(basic)==1,"watch basic function missing")
+    legacy="171.34-2026-frozen"
+    constants=[n for n in ast.walk(basic[0]) if isinstance(n,ast.Constant) and n.value==legacy]
+    require(bool(constants),"watch basic legacy model gate missing")
+    targets=[]
+    for node in constants:
+        comparisons=[c for c in ast.walk(basic[0]) if isinstance(c,ast.Compare)
+                     and (c.left is node or any(x is node for x in c.comparators))]
+        require(len(comparisons)==1,"unexpected basic model gate: "+ast.unparse(basic[0]))
+        c=comparisons[0]
+        require(len(c.ops)==1 and isinstance(c.ops[0],(ast.Eq,ast.NotEq)) and
+                any(isinstance(x,ast.Constant) and x.value=="model" for x in ast.walk(c)),
+                "unreviewed basic model comparison: "+ast.unparse(c))
+        targets.append(node)
+        print("WATCH_BASIC_MODEL_GATE",ast.unparse(c),flush=True)
+    # AST offsets are UTF-8 byte offsets; preserve every other source byte.
+    lines=source.encode("utf-8").splitlines(keepends=True)
+    for node in sorted(targets,key=lambda n:(n.lineno,n.col_offset),reverse=True):
+        require(node.lineno==node.end_lineno,"multiline model literal")
+        i=node.lineno-1
+        lines[i]=lines[i][:node.col_offset]+b"stage12_watch.expected_model(day)"+lines[i][node.end_col_offset:]
+    updated=b"".join(lines).decode("utf-8")
+    ast.parse(updated)
+    return updated
+
+
 def patch_source(source):
     """Patch exact inspected anchors; refuse an unexpected old image."""
     import ast
@@ -118,8 +157,8 @@ def patch_source(source):
   except Exception:flag('画面キャッシュ更新失敗',day)
   finally:store._session=read_only
  shown=display_check(day,stage,final) if stage else 0""")
-    # The inspected audit is the sole known model-name gate. Fail if another
-    # active function still compares to the old hard-coded identifier.
+    s=patch_basic_model_gate(s)
+    # Refuse any other unreviewed legacy gate in active functions.
     tree=ast.parse(s)
     for n in tree.body:
         if isinstance(n,ast.FunctionDef) and n.name not in ("dryrun",):
