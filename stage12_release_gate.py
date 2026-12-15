@@ -49,8 +49,6 @@ def main():
     diag = original.replace(old,"e = verified_stage12_extra(day,card,resolver)")
     diag = diag.replace("from refresh_aux import day_cards, verify_coverage",
                         "from refresh_aux import day_cards, verify_coverage, verified_stage12_extra, refresh")
-    diag = diag.replace("    total_races = total_starters = 0",
-                        "    total_races = total_starters = 0")
     # Inject a resolver in module scope. The diagnostic invokes the real integrated function.
     code = """from official_popularity import Official
 resolver = Official()
@@ -118,7 +116,12 @@ finally:
     c["args"] = ["-c",code]
     t["maxRetries"] = 0
     replace(template,NAME)
-    run("run","jobs","execute",NAME,"--wait")
+    result = sp.run(gc("run","jobs","execute",NAME,"--wait"))
+    sp.run(["gcloud","logging","read",
+            f'resource.type="cloud_run_job" AND resource.labels.job_name="{NAME}"',
+            "--project",PROJECT,"--freshness=2h","--limit=150",
+            "--order=asc","--format=value(textPayload)"])
+    result.check_returncode()
     Path("stage12_verified_image.txt").write_text(image+"\n")
     print("RELEASE_GATE_OK",image,NAME,flush=True)
 
