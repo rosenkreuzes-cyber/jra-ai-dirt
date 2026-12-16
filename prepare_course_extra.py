@@ -1,0 +1,192 @@
+"""Build and verify the course-extra overlay without touching production.
+After the Streamlit main branch is updated, --apply pins all three jobs
+with rollback. Existing schedules, secrets, private models and DBs remain.
+"""
+import argparse
+import datetime as dt
+import json
+import re
+import subprocess as sp
+import tempfile
+import urllib.request
+from pathlib import Path
+from zoneinfo import ZoneInfo
+import yaml
+
+from stage12_cutover import (PROJECT,REGION,MAIN,WATCH,MORNING,RETRY_SCHED,
+    COLLECTOR,WATCH_NEW,SCHEDULES,URI,cmd,get,run,job,task,container,scheds,
+    no_active,pin,replace,require,success)
+
+REPO=COLLECTOR.split("@")[0]
+RAW="https://raw.githubusercontent.com/rosenkreuzes-cyber/jra-ai-dirt/"
+MANIFEST=Path("course_extra_gate.json")
+FILES=("wager_policy.py","collect_t10_odds.py","app.py",
+       "patch_course_extra_watch.py","test_course_extra.py")
+SCHEDULE_NAMES=(*SCHEDULES,RETRY_SCHED)
+EXPECTED_OLD={MAIN:COLLECTOR,WATCH:WATCH_NEW}
+CHECK = """
+import json,os,runpy
+from google.oauth2.service_account import Credentials
+from google.auth.transport.requests import AuthorizedSession
+import drive_db_store as store
+import release171 as release
+from aux_release import pointer,check_pins,current_folder
+from aux_history import cutoff
+from wager_policy import COURSE_EXTRA_RULES,course_extra_enabled
+from pathlib import Path
+# Only read scopes; do not run the production watcher, collector or notification.
+info=json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"])
+def readonly():
+    return AuthorizedSession(Credentials.from_service_account_info(info,scopes=[
+        "https://www.googleapis.com/auth/drive.readonly",
+        "https://www.googleapis.com/auth/devstorage.read_only"]))
+store._session=readonly
+bucket=store.setting("ODDS_STAGING_BUCKET")
+assert store.setting("JRA_AUTO_AUX")=="1"
+assert store.setting("JRA_2027_MODE")=="frozen2026"
+assert course_extra_enabled("2026-12-19",store.setting("JRA_COURSE_EXTRA"))
+with readonly() as s:
+    p,_=pointer(s,bucket)
+    assert p
+    check_pins(p,release.DIGEST,release.STAGE12_SHA)
+    stage=store.load_t10_stage(s,bucket,"2026-12-12")
+    assert len(stage)==18
+folder=current_folder(release.DIGEST,release.STAGE12_SHA)
+assert cutoff(folder/"aux171.sqlite","history")==cutoff(folder/"history.sqlite","past")==p["through"]
+print("COURSE_EXTRA_HISTORY_OK",p["through"],flush=True)
+# Functional tests import collector and exercise the actual app payout functions.
+runpy.run_path("/app/test_course_extra.py",run_name="__main__")
+print("COURSE_EXTRA_CLOUD_OK",flush=True)
+"""
+
+def retry_name():
+    g=json.loads(Path("stage12_watch_gate.json").read_text())
+    n=g["retry"]
+    require(re.fullmatch(r"jra-stage12-retry-\d{14}",n),"Retry job name")
+    return n
+
+def preflight():
+    retry=retry_name()
+    jobs={n:job(n) for n in (MAIN,WATCH,retry)}
+    for n,img in {**EXPECTED_OLD,retry:COLLECTOR}.items():
+        require(container(jobs[n])["image"]==img,"Current production image differs: "+n)
+        env={e["name"]:e.get("value") for e in container(jobs[n]).get("env",[])}
+        require(env.get("JRA_AUTO_AUX")=="1" and env.get("JRA_2027_MODE")=="frozen2026","Production flags: "+n)
+    require(container(jobs[retry]).get("args")==["--retry-aux-today"],"Retry arguments")
+    ss=scheds()
+    for n,(_,schedule,target) in SCHEDULES.items():
+        a=ss[n]
+        require(a["state"]=="ENABLED" and a["schedule"]==schedule and a["httpTarget"]["uri"]==URI+target+":run","Scheduler differs: "+n)
+    a=ss[RETRY_SCHED]
+    require(a["state"]=="ENABLED" and a["schedule"]=="0 19,21 * * *" and a["httpTarget"]["uri"]==URI+retry+":run","Retry schedule")
+    return jobs,{n:ss[n] for n in SCHEDULE_NAMES},retry
+
+def fetch(commit,name):
+    with urllib.request.urlopen(RAW+commit+"/"+name,timeout=30) as r:
+        return r.read()
+
+def build(commit):
+    require(re.fullmatch(r"[0-9a-f]{40}",commit),"Pin full GitHub commit")
+    jobs,ss,retry=preflight()
+    stamp=dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S")
+    collector=REPO+":course-extra-collector-"+stamp
+    watch=REPO+":course-extra-watch-"+stamp
+    with tempfile.TemporaryDirectory() as d:
+        p=Path(d)
+        for name in FILES:(p/name).write_bytes(fetch(commit,name))
+        (p/"Dockerfile.collector").write_text(
+            f"FROM {COLLECTOR}\nCOPY wager_policy.py collect_t10_odds.py app.py test_course_extra.py /app/\n"
+            "RUN python -m py_compile /app/app.py /app/collect_t10_odds.py /app/wager_policy.py && python /app/test_course_extra.py\n")
+        (p/"Dockerfile.watch").write_text(
+            f"FROM {WATCH_NEW}\nCOPY wager_policy.py collect_t10_odds.py app.py patch_course_extra_watch.py test_course_extra.py /app/\n"
+            "COPY app.py /app/ui171.py\nRUN python /app/patch_course_extra_watch.py && python /app/test_course_extra.py\n")
+        config={"steps":[{"name":"gcr.io/cloud-builders/docker",
+                          "args":["build","-f","Dockerfile.collector","-t",collector,"."]},
+                         {"name":"gcr.io/cloud-builders/docker",
+                          "args":["build","-f","Dockerfile.watch","-t",watch,"."]}],
+                "images":[collector,watch],"timeout":"1200s"}
+        (p/"cloudbuild.json").write_text(json.dumps(config))
+        run("builds","submit",p,"--config",p/"cloudbuild.json")
+    collector,watch=pin(collector),pin(watch)
+    name="jra-course-extra-check-"+stamp
+    diagnostic=job(WATCH); c=container(diagnostic)
+    c["image"]=watch;c["command"]=["python"];c["args"]=["-c",CHECK]
+    task(diagnostic)["maxRetries"]=0
+    # Execute only read-only diagnostic, not the original watcher.
+    replace(diagnostic,name)
+    result=sp.run(cmd("run","jobs","execute",name,"--wait"))
+    sp.run(["gcloud","logging","read",f'resource.type="cloud_run_job" AND resource.labels.job_name="{name}"',
+            "--project",PROJECT,"--freshness=2h","--limit=100","--order=asc","--format=value(textPayload)"])
+    result.check_returncode()
+    # Read back exact digest on the successful diagnostic.
+    require(container(job(name))["image"]==watch,"Diagnostic image mismatch")
+    success(name)
+    MANIFEST.write_text(json.dumps(dict(commit=commit,collector=collector,watch=watch,
+                              retry=retry,diagnostic=name),indent=2)+"\n")
+    print("COURSE_EXTRA_GATE_READY",collector,watch,flush=True)
+    print("PRODUCTION_NOT_CHANGED",flush=True)
+
+def rollback(backup):
+    old=json.loads((backup/"manifest.json").read_text())
+    for n in SCHEDULE_NAMES:
+        if scheds()[n]["state"]=="ENABLED":run("scheduler","jobs","pause",n,scheduler=True)
+    for n in (MAIN,WATCH,old["retry"]):no_active(n)
+    for n in (MAIN,WATCH,old["retry"]):
+        replace(yaml.safe_load((backup/(n+".yaml")).read_text()),n)
+    for n in SCHEDULE_NAMES:
+        if scheds()[n]["state"]!="ENABLED":run("scheduler","jobs","resume",n,scheduler=True)
+    print("COURSE_EXTRA_ROLLBACK_OK",backup,flush=True)
+
+def apply():
+    gate=json.loads(MANIFEST.read_text())
+    jobs,ss,retry=preflight()
+    require(gate["retry"]==retry,"Retry mismatch")
+    require(container(job(gate["diagnostic"]))["image"]==gate["watch"],"Diagnostic image changed")
+    success(gate["diagnostic"])
+    # Do not switch unless the exact verified commit has reached Streamlit main.
+    require(re.fullmatch(r"[0-9a-f]{40}",gate["commit"]),"Commit mismatch")
+    for name in ("app.py","wager_policy.py"):
+        require(fetch("main",name)==fetch(gate["commit"],name),"GitHub main is not the verified app: "+name)
+    now=dt.datetime.now(ZoneInfo("Asia/Tokyo"))
+    from datetime import date
+    # Permit maintenance outside racing dates or outside the active window.
+    # The 2026/2027 calendar comes from the same immutable source.
+    ns={}
+    exec(compile(fetch(gate["commit"],"annual_policy.py"),"annual_policy.py","exec"),ns)
+    require(not ns["planned"](now.date()) or now.hour>=22 or now.hour<7,"Race-day active hours: no update")
+    for n in jobs:no_active(n)
+    backup=Path.home()/("course_extra_rollback_"+now.strftime("%Y%m%d%H%M%S"))
+    backup.mkdir(mode=0o700)
+    for n,j in jobs.items():
+        p=backup/(n+".yaml");p.write_text(yaml.safe_dump(j));p.chmod(0o600)
+    (backup/"manifest.json").write_text(json.dumps(gate))
+    print("COURSE_EXTRA_ROLLBACK_BACKUP",backup,flush=True)
+    try:
+        for n in SCHEDULE_NAMES:run("scheduler","jobs","pause",n,scheduler=True)
+        for n in jobs:no_active(n)
+        for n,img in ((MAIN,gate["collector"]),(retry,gate["collector"]),(WATCH,gate["watch"])):
+            run("run","jobs","update",n,"--image",img,"--update-env-vars","JRA_COURSE_EXTRA=1")
+            c=container(job(n));require(c["image"]==img,"Image readback: "+n)
+            require({x["name"]:x.get("value") for x in c.get("env",[])}.get("JRA_COURSE_EXTRA")=="1","Flag readback")
+        for n in SCHEDULE_NAMES:run("scheduler","jobs","resume",n,scheduler=True)
+        final=scheds()
+        require(all(final[n]["state"]=="ENABLED" and final[n]["schedule"]==ss[n]["schedule"]
+                    and final[n]["httpTarget"]["uri"]==ss[n]["httpTarget"]["uri"] for n in SCHEDULE_NAMES),"Scheduler readback")
+        print("COURSE_EXTRA_PRODUCTION_OK",flush=True)
+    except BaseException:
+        print("COURSE_EXTRA_CUTOVER_FAILED",backup,flush=True)
+        rollback(backup)
+        raise
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    group=parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--prepare",metavar="COMMIT")
+    group.add_argument("--apply",action="store_true")
+    group.add_argument("--rollback",type=Path)
+    args=parser.parse_args()
+    if args.prepare:build(args.prepare)
+    elif args.apply:apply()
+    else:rollback(args.rollback)
+
+if __name__=="__main__":main()
