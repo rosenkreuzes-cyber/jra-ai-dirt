@@ -13,7 +13,7 @@ import race_services as races
 from integrated_index import VERSION, score
 from release171 import load_selection
 from annual_policy import version_for
-from wager_policy import trio_wager, wager_exclusion_reasons
+from wager_policy import trio_wager, wager_exclusion_reasons, course_extra_enabled, course_extra_fields
 
 st.set_page_config(page_title="JRAダートAI", page_icon="🏇", layout="centered")
 st.title("JRAダートAI")
@@ -23,7 +23,7 @@ try:
 except (ValueError, TypeError):
     initial_day = display_cache.default_day(now().date())
 day = st.date_input("開催日", value=initial_day)
-st.caption(version_for(day, VERSION) + " ｜ 3連複・各レース400円")
+st.caption(version_for(day, VERSION) + " ｜ 3連複・基本400円／指定コース追加1点100円（最大500円）")
 day_key = day.isoformat()
 if st.query_params.get("day") != day_key:
     st.query_params["day"] = day_key
@@ -117,9 +117,13 @@ def received_payout(prediction, result):
     tickets = prediction.get("bets")
     if tickets is None:
         tickets = itertools.combinations(sorted(prediction["top4"]), 3)
+    paid = 0
     if any(tuple(sorted(ticket)) == winning_combo for ticket in tickets):
-        return result["trio_payout_100yen"] * prediction.get("bet_unit", 100) // 100
-    return 0
+        paid = result["trio_payout_100yen"] * prediction.get("bet_unit", 100) // 100
+    extra = prediction.get("extra_bet")
+    if extra and tuple(sorted(extra["horses"])) == winning_combo:
+        paid += result["trio_payout_100yen"] * int(extra["stake"]) // 100
+    return paid
 
 
 def staged_prediction(record, rid, race_date):
@@ -508,12 +512,16 @@ if cards:
                 market = trio if timing == "発走前取得" else None
                 if saved:
                     four, bets, unit = saved["top4"], saved.get("bets", []), saved.get("bet_unit", 0)
+                    extra_fields = dict(extra_bet=saved.get("extra_bet"), stake=saved.get("stake", 400),
+                                        course_extra_enabled=saved.get("course_extra_enabled", False))
                 else:
                     try:
                         if result or stale_bundle:
                             raise ValueError("事前の確定予想なし")
                         VERSION171, select_live = load_selection(c["race_date"])
                         four, bets, unit = select_live(c, inputs171, through, automatic, now())
+                        extra_fields = course_extra_fields(c, ranking, bets, unit, automatic,
+                            course_extra_enabled(c["race_date"], store.setting("JRA_COURSE_EXTRA")))
                     except Exception as pending:
                         st.warning(f"採点保留　{pending}")
                         if result:
@@ -549,7 +557,14 @@ if cards:
                     st.write(label+"　"+"・".join(map(str,four)))
                 display_bets = (chosen if saved and saved.get("eligible", True)
                                 else bets if bets else list(itertools.combinations(sorted(four), 3)))
-                show_race_odds(display_bets, trio, research_only=not eligible)
+                extra = extra_fields["extra_bet"]
+                if extra and (saved.get("eligible", True) if saved else eligible):
+                    rank_text = "・".join(map(str, extra["ranks"]))
+                    horses_text = "－".join(map(str, extra["horses"]))
+                    st.write(f"**高配当追加1点・100円**　{horses_text}（指数{rank_text}位）")
+                    st.caption(f"合計購入額 {extra_fields['stake']:,}円（基本買い目は維持）")
+                    display_bets = list(display_bets) + [extra["horses"]]
+                show_race_odds(display_bets, trio, research_only=not (saved.get("eligible", True) if saved else eligible))
                 if result:
                     show_race_result(c, result)
                     if is_purchase_prediction(saved):
@@ -571,7 +586,7 @@ if cards:
                         top4=four,bets=bets,ranking=ranking,
                         going=c["target_going"],going_source=c.get("going_source"),
                         going_checked_at=c.get("going_checked_at"),going_observed_at=c.get("going_observed_at"),
-                        history_through=through,stake=400 if eligible else 0,
+                        history_through=through,**extra_fields,
                         bet_unit=unit if eligible else 0, eligible=eligible,
                         saved_at=now().isoformat(),market=market if market and market["timing"]=="発走前取得" else None,
                         win_market=win if win and win["timing"]=="発走前取得" else None))
