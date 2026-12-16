@@ -14,7 +14,7 @@ import race_services as races
 from integrated_index import MODEL_PATH, score
 from release171 import load_selection
 from annual_policy import planned
-from wager_policy import wager_exclusion_reasons
+from wager_policy import wager_exclusion_reasons, course_extra_enabled, course_extra_fields
 
 MINUTE = dt.timedelta(minutes=1)
 LEAD = 10 * MINUTE
@@ -105,13 +105,15 @@ def make_prediction(record, registry):
     ranking, through = score(card, registry, inputs171=inputs)
     version, select_live = load_selection(card["race_date"])
     top4, bets, unit = select_live(card, inputs, through, record, now())
+    extra = course_extra_fields(card, ranking, bets, unit, record,
+                                course_extra_enabled(card["race_date"], store.setting("JRA_COURSE_EXTRA")))
     confirmed = now()
     if confirmed >= dt.datetime.fromisoformat(record["scheduled_post"]):
         raise ValueError("発走時刻を過ぎたため確定保留")
     return dict(race_id=record["race_id"], race_date=record["race_date"], model=version,
                 acquired_at=record["win"]["observed"],
                 top4=top4, ranking=ranking, bets=bets, bet_unit=unit,
-                stake=unit * len(bets), eligible=not exclusions, exclusion_reasons=exclusions,
+                eligible=not exclusions, exclusion_reasons=exclusions, **extra,
                 going=card["target_going"], history_through=through,
                 saved_at=confirmed.isoformat(), market=record["trio"], win_market=record["win"],
                 origin="cloud_t10")
