@@ -8,6 +8,7 @@ import json
 import re
 import subprocess as sp
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -126,6 +127,30 @@ def build(commit):
     print("COURSE_EXTRA_GATE_READY",collector,watch,flush=True)
     print("PRODUCTION_NOT_CHANGED",flush=True)
 
+def wait_inactive(names, seconds=180):
+    """Drain already submitted jobs after their schedulers have been paused."""
+    deadline=time.monotonic()+seconds
+    while True:
+        active=[]
+        for n in names:
+            try:no_active(n)
+            except RuntimeError as e:
+                if str(e)!="Active execution: "+n:raise
+                active.append(n)
+        if not active:
+            print("COURSE_EXTRA_JOBS_IDLE",flush=True)
+            return
+        if time.monotonic()>=deadline:
+            raise RuntimeError("Active jobs did not finish; no forced cancellation: "+", ".join(active))
+        print("COURSE_EXTRA_DRAIN",", ".join(active),flush=True)
+        time.sleep(5)
+
+def restore_schedulers(before):
+    for n in SCHEDULE_NAMES:
+        current=scheds()[n]["state"]
+        if before[n]["state"]=="ENABLED" and current!="ENABLED":
+            run("scheduler","jobs","resume",n,scheduler=True)
+
 def rollback(backup):
     old=json.loads((backup/"manifest.json").read_text())
     for n in SCHEDULE_NAMES:
@@ -154,17 +179,22 @@ def apply():
     ns={}
     exec(compile(fetch(gate["commit"],"annual_policy.py"),"annual_policy.py","exec"),ns)
     require(not ns["planned"](now.date()) or now.hour>=22 or now.hour<7,"Race-day active hours: no update")
-    for n in jobs:no_active(n)
     backup=Path.home()/("course_extra_rollback_"+now.strftime("%Y%m%d%H%M%S"))
     backup.mkdir(mode=0o700)
     for n,j in jobs.items():
         p=backup/(n+".yaml");p.write_text(yaml.safe_dump(j));p.chmod(0o600)
     (backup/"manifest.json").write_text(json.dumps(gate))
     print("COURSE_EXTRA_ROLLBACK_BACKUP",backup,flush=True)
+    changed=False
     try:
         for n in SCHEDULE_NAMES:run("scheduler","jobs","pause",n,scheduler=True)
-        for n in jobs:no_active(n)
+        require(all(scheds()[n]["state"]=="PAUSED" for n in SCHEDULE_NAMES),"Scheduler pause readback")
+        wait_inactive(jobs)
+        # A second read catches executions submitted just before the pause.
+        time.sleep(5)
+        wait_inactive(jobs)
         for n,img in ((MAIN,gate["collector"]),(retry,gate["collector"]),(WATCH,gate["watch"])):
+            changed=True
             run("run","jobs","update",n,"--image",img,"--update-env-vars","JRA_COURSE_EXTRA=1")
             c=container(job(n));require(c["image"]==img,"Image readback: "+n)
             require({x["name"]:x.get("value") for x in c.get("env",[])}.get("JRA_COURSE_EXTRA")=="1","Flag readback")
@@ -175,7 +205,12 @@ def apply():
         print("COURSE_EXTRA_PRODUCTION_OK",flush=True)
     except BaseException:
         print("COURSE_EXTRA_CUTOVER_FAILED",backup,flush=True)
-        rollback(backup)
+        if changed:
+            rollback(backup)
+        else:
+            restore_schedulers(ss)
+            require(all(scheds()[n]["state"]==ss[n]["state"] for n in SCHEDULE_NAMES),"Scheduler restoration incomplete")
+            print("COURSE_EXTRA_ABORTED_NO_IMAGE_CHANGE",flush=True)
         raise
 
 def main():
