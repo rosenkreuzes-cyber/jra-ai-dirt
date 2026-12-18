@@ -7,18 +7,20 @@ import json
 import sqlite3
 import time
 from pathlib import Path
-from requests import HTTPError
 
 import drive_db_store as store
 import race_services as races
 from integrated_index import MODEL_PATH, score
 from release171 import load_selection
 from annual_policy import planned
+from race_settlement import access_limited
 from wager_policy import wager_exclusion_reasons, course_extra_enabled, course_extra_fields
 
 MINUTE = dt.timedelta(minutes=1)
 LEAD = 10 * MINUTE
-RESULTS_AT = dt.time(17, 40)
+RESULT_POLL_ATTEMPTS = 8
+RESULT_POLL_INTERVAL = 5 * MINUTE
+RESULT_POLL_BUDGET = 45 * MINUTE
 
 
 def now():
@@ -146,7 +148,7 @@ def _collect_result_rows(day, cards, stop_before=None):
             continue
         # Leave time for one large Drive upload before the first T-10 deadline.
         if stop_before and now() >= stop_before:
-            print("T-10保護のため履歴補完を中断し次回再開します", flush=True)
+            print("時間予算保護のため結果取得を中断し次回再開します", flush=True)
             stop = True
             break
         race = dict(card, race_date=day)
@@ -167,7 +169,7 @@ def _collect_result_rows(day, cards, stop_before=None):
                 print(f"全出走馬履歴の追加保留 {race_id}: {reason}", flush=True)
         except Exception as exc:
             print(f"結果取得保留 {race_id} {exc}", flush=True)
-            if isinstance(exc, HTTPError) and exc.response is not None and exc.response.status_code in (403, 429):
+            if access_limited(exc):
                 print("接続先の制限を受けたため、残りの結果取得を停止します", flush=True)
                 stop = True
                 break
@@ -188,18 +190,48 @@ def _store_result_rows(summaries, details):
 
 
 def collect_results(day, cards):
-    """Preserve settled payouts and append only verified full runner details."""
+    """Today's result acquisition follows actual venue-final settlement.
+    Historical backfills retain one-pass behavior. Never overwrite facts.
+    """
     if not cards:
         return
-    scheduled = dt.datetime.combine(day, RESULTS_AT, tzinfo=races.TRIO_JST)
-    delay = (scheduled - now()).total_seconds()
-    if delay > 0:
-        print(f"結果取得予定 {scheduled:%H:%M} JST", flush=True)
-        time.sleep(delay)
-    summaries, details, old_summaries, old_details, _ = _collect_result_rows(day, cards)
-    _store_result_rows(summaries, details)
-    print(f"結果確認 {old_summaries + len(summaries)}/{len(cards)}件、"
-          f"全馬履歴 {old_details + len(details)}/{len(cards)}件", flush=True)
+    current = now()
+    if day > current.date():
+        raise ValueError("未来日の結果取得はできません")
+    live = day == current.date()
+    if live:
+        from race_settlement import wait_for_final
+        wait_for_final(day)
+    deadline = now() + RESULT_POLL_BUDGET if live else None
+    if live:
+        deadline = min(deadline, dt.datetime.combine(day + dt.timedelta(days=1),
+                       dt.time.min, tzinfo=races.TRIO_JST))
+    attempts = RESULT_POLL_ATTEMPTS if live else 1
+    for attempt in range(attempts):
+        summaries, details, old_summaries, old_details, stop = _collect_result_rows(
+            day, cards, stop_before=deadline)
+        _store_result_rows(summaries, details)
+        if not live:
+            print(f"結果確認 {old_summaries + len(summaries)}/{len(cards)}件、"
+                  f"全馬履歴 {old_details + len(details)}/{len(cards)}件", flush=True)
+            return
+        # Confirm actual committed rows, not just fetched rows or upload counts.
+        summary_ids = set(store.read_records("integrated_results", race_date=day)) & set(cards)
+        detail_ids = set(store.read_records("integrated_runner_results", race_date=day)) & set(cards)
+        print(f"結果確認 {len(summary_ids)}/{len(cards)}件、"
+              f"全馬履歴 {len(detail_ids)}/{len(cards)}件", flush=True)
+        if summary_ids == detail_ids == set(cards):
+            print(f"DAY_DIRT_RESULTS_COMPLETE {day} {len(cards)}R", flush=True)
+            return
+        # The scan stops on provider access restriction or budget exhaustion.
+        # Do not retry in this execution; the next scheduled job may retry.
+        if stop or attempt + 1 == attempts:
+            break
+        if now() + RESULT_POLL_INTERVAL >= deadline:
+            break
+        print(f"確定結果・全馬履歴不足：{RESULT_POLL_INTERVAL.total_seconds()/60:g}分後再確認", flush=True)
+        time.sleep(RESULT_POLL_INTERVAL.total_seconds())
+    raise RuntimeError(f"当日確定結果・全馬履歴未完了 {day}：補助履歴は更新せず再試行へ")
 
 
 def model_history_through():
