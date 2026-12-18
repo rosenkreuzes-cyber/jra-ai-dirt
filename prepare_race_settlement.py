@@ -64,14 +64,17 @@ suite=unittest.defaultTestLoader.loadTestsFromNames(["test_race_settlement","tes
 assert unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()
 # Read-only real historical final-race replay including non-dirt races.
 # Never create a prediction, update Drive/history, or send a notification.
-from race_settlement import final_posts
-import race_services as races
+from race_settlement import final_posts,published_finals
 d=dt.date(2026,12,12)
 posts=final_posts(d)
-assert len(posts)==3, "Expected three historical venues"
-for rid,(venue,post) in sorted(posts.items()):
-    assert races.result_get_final_confirmation(d,venue,rid,post)
-    print("RACE_SETTLEMENT_REPLAY_OK",venue,rid,post.isoformat(),flush=True)
+assert set(posts)=={"202606050312","202609050312","202607040312"}, "Expected exact historical final races"
+print("RACE_SETTLEMENT_PROGRAM_OK", sorted(posts),flush=True)
+actual=published_finals(d,posts)
+assert set(actual)==set(posts)
+assert posts["202609050312"][1].strftime("%H:%M")=="16:00"
+assert actual["202609050312"][1].strftime("%H:%M")=="16:01"
+for rid,(venue,post) in sorted(actual.items()):
+    print("RACE_SETTLEMENT_REPLAY_OK",venue,rid,"scheduled="+posts[rid][1].isoformat(),"published="+post.isoformat(),"source=JRA",flush=True)
 print("RACE_SETTLEMENT_CLOUD_OK",flush=True)
 """
 
