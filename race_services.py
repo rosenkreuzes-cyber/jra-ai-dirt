@@ -1218,7 +1218,7 @@ def result_provider_id(key, prediction, races):
     return f"{prefix}{kai:02d}{session:02d}{race_no:02d}"
 
 
-def result_select_check(soup, rid, day, venue, race_no):
+def result_select_check(soup, rid, day, venue, race_no, *, require_dirt=True):
     tokens = (day.strftime("%Y%m%d"), f"{day.year}年{day.month}月{day.day}日",
               day.strftime("%Y年%m月%d日"), day.isoformat(), day.strftime("%Y/%m/%d"))
     title = soup.select_one("title")
@@ -1235,11 +1235,13 @@ def result_select_check(soup, rid, day, venue, race_no):
             if q.get("race_id") and q["race_id"] != [rid]:
                 raise ValueError("結果ページが別のレースに切り替わりました。")
     surface, _, _ = mobile_race_surface(soup)
-    if surface != "ダート":
+    if require_dirt and surface != "ダート":
         raise ValueError("結果ページでダートレースと確認できません。")
+    if not require_dirt and surface not in ("ダート", "芝", "障害"):
+        raise ValueError("最終競走結果のコース区分未確認")
 
 
-def result_parse_public(soup):
+def result_parse_public(soup, *, allow_refund_rows=False):
     """速報ではなく、確定結果表と３連複払戻の一致を検証して返す。"""
     table = soup.select_one("table#All_Result_Table")
     if not table:
@@ -1287,6 +1289,10 @@ def result_parse_public(soup):
                 continue
             label = re.sub(r"\s+","",clean_text(cells[0].get_text(" ",strip=True)))
             if label in {"返還","返還馬番"}:
+                if allow_refund_rows:
+                    # Only for proving the final race has settled, not for
+                    # recording any wager or runner history.
+                    continue
                 raise ValueError("返還を含む特殊結果のため、自動入力していません。")
             if label in {"3連複","三連複"}:
                 payouts.append(cells)
@@ -1310,7 +1316,7 @@ def result_parse_public(soup):
     return top3,value
 
 
-def _validated_result_page(key, prediction, races):
+def _validated_result_page(key, prediction, races, *, require_dirt=True):
     from bs4 import BeautifulSoup
     day, venue, race_no = result_prediction_target(key, prediction)
     if not result_can_fetch(key, prediction, races):
@@ -1326,7 +1332,7 @@ def _validated_result_page(key, prediction, races):
                 or urllib.parse.parse_qs(resolved.query).get("race_id") != [rid]):
             raise ValueError("目的の確定結果ページを開けませんでした。")
         soup = BeautifulSoup(response.content, "html.parser")
-    result_select_check(soup, rid, day, venue, race_no)
+    result_select_check(soup, rid, day, venue, race_no, require_dirt=require_dirt)
     return soup, rid, day, venue, url
 
 
@@ -1490,6 +1496,23 @@ def result_get_stage12(key, card, races):
                 runners=result_parse_stage12_details(soup, card, top3),
                 source="netkeiba 確定個別成績", source_url=url,
                 fetched_at_utc=datetime.datetime.now(datetime.timezone.utc).isoformat())
+
+
+def result_get_final_confirmation(day, venue, rid, post):
+    """Read-only completion evidence for a venue's last race of any surface.
+    The normal payout validation is deliberately retained, including rejection
+    of an unsettled, cancelled or ambiguous result. A separate scratch-refund
+    row may be ignored only as evidence of a normal settled trio. No turf history
+    is written and existing dirt-only result readers are not relaxed.
+    """
+    if post.date() != day or post.utcoffset() != datetime.timedelta(hours=9):
+        raise ValueError("最終競走の開催日・時刻不一致")
+    card = dict(race_date=day.isoformat(), course=venue, race_no=int(rid[-2:]),
+                netkeiba_race_id=rid, heading_raw=f"発走時刻：{post.hour}時{post.minute}分")
+    race = dict(card, race_date=day)
+    soup, *_ = _validated_result_page(race_key(day, race), card, [race], require_dirt=False)
+    result_parse_public(soup, allow_refund_rows=True)
+    return True
 
 
 def result_get_public_with_runners(key, prediction, races):
