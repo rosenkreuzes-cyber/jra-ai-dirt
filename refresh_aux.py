@@ -71,7 +71,10 @@ def refresh(through):
     through=str(through)
     current=dt.datetime.now(races.TRIO_JST)
     model_year(through)
-    require(through<current.date().isoformat() or (through==current.date().isoformat() and current.time()>=dt.time(17,40)),'開催終了前は更新しない')
+    require(through<=current.date().isoformat(),'未来日の履歴は更新しない')
+    if through==current.date().isoformat():
+        from race_settlement import verify_final
+        verify_final(current.date())
     bucket=store.setting('ODDS_STAGING_BUCKET'); require(bucket,'GCS未設定')
     with store._session() as session, store.bucket_lock(session,bucket,'locks/jra-aux-history-2026'), tempfile.TemporaryDirectory() as tmp, closing(Official()) as resolver:
         folder=Path(tmp); p,generation=pointer(session,bucket)
@@ -127,7 +130,7 @@ def refresh(through):
 def retry_today():
     from collect_t10_odds import repair_pending, collect_results
     current=dt.datetime.now(races.TRIO_JST)
-    require(current.time()>=dt.time(18,30),'開催終了後に再試行してください')
+    from race_settlement import verify_final
     day=current.date(); bucket=store.setting('ODDS_STAGING_BUCKET')
     require(bucket,'GCS未設定')
     with store._session() as session:
@@ -139,6 +142,9 @@ def retry_today():
             print('両補助履歴は更新済み',flush=True); return
         # Serialize with the current day's morning collector. No T-10 overlap.
         with store.bucket_lock(session,bucket,f'locks/t10-{day}'):
+            # Not a clock cutoff: do not enter today's repair before the
+            # live final races are demonstrably settled.
+            verify_final(day)
             require(repair_pending()==0,'過去の全馬履歴未補完')
             collect_results(day,day_cards(day))
             return refresh(day)
