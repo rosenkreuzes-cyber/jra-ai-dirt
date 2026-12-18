@@ -531,6 +531,15 @@ if cards:
                         extra_fields = course_extra_fields(c, ranking, bets, unit, automatic,
                             course_extra_enabled(c["race_date"], store.setting("JRA_COURSE_EXTRA")))
                     except Exception as pending:
+                        # Display-only reference; never manufacture a T-10 record.
+                        if (not automatic and not result and not stale_bundle
+                                and start is not None and now() < start
+                                and ranking and len(ranking) >= 4):
+                            preview_four = [int(row["horse_no"]) for row in ranking[:4]]
+                            preview_bets = list(itertools.combinations(sorted(preview_four), 3))
+                            st.info("暫定予想（指数上位4頭・参考BOX）　" + "・".join(map(str, preview_four)))
+                            st.caption("第12段階の確定買い目は発走10分前データ確認後に表示します。暫定予想は確定保存・採点の対象外です。")
+                            show_race_odds(preview_bets, trio, research_only=not eligible)
                         st.warning(f"採点保留　{pending}")
                         if result:
                             show_race_result(c, result)
