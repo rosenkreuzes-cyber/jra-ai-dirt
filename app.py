@@ -210,7 +210,7 @@ def cumulative_reference_rows(days, results, score_fn, exclusion_fn, on_progress
             payout = reference_box_payout(four, result)
             rows.append(dict(race_date=race_date, race_id=str(rid),
                              race_name=card.get("race_name", str(rid)),
-                             eligible=not exclusion_fn(card), stake=400, payout=payout))
+                             eligible=not exclusion_fn(dict(card, race_date=race_date)), stake=400, payout=payout))
         except Exception as exc:
             skipped.append(dict(race_date=race_date, race_id=str(rid), reason=str(exc)))
         finally:
@@ -448,10 +448,18 @@ if cards:
     ordered.sort(key=lambda item: (item[0] or dt.time.max, item[1]["course"], item[1]["race_no"]))
     for post_time, c in ordered:
         start_label = post_time.strftime("%H:%M") if post_time is not None else "発走時刻未確認"
-        exclusions = wager_exclusion_reasons(c)
+        exclusions = wager_exclusion_reasons(dict(c, race_date=day_key))
         rid = c["netkeiba_race_id"]
         result = saved_results.get(rid)
         saved = saved_predictions.get(rid)
+        # Never reclassify an immutable confirmed decision by today's rules.
+        if saved:
+            if saved.get("eligible", True):
+                exclusions = []
+            elif saved.get("exclusion_reasons"):
+                exclusions = list(saved["exclusion_reasons"])
+            elif not exclusions:
+                exclusions = ["保存済み研究対象"]
         race_label = f"{start_label}　{c['race_name']}"
         if exclusions:
             race_label = f":blue[{race_label}　研究対象]"
@@ -587,7 +595,7 @@ if cards:
                         going=c["target_going"],going_source=c.get("going_source"),
                         going_checked_at=c.get("going_checked_at"),going_observed_at=c.get("going_observed_at"),
                         history_through=through,**extra_fields,
-                        bet_unit=unit if eligible else 0, eligible=eligible,
+                        bet_unit=unit if eligible else 0, eligible=eligible, exclusion_reasons=exclusions,
                         saved_at=now().isoformat(),market=market if market and market["timing"]=="発走前取得" else None,
                         win_market=win if win and win["timing"]=="発走前取得" else None))
             except Exception as exc:
@@ -604,7 +612,7 @@ if cards:
             raise ValueError("最新データの確認後に確定してください")
         confirmed = now()
         still_open = {c["netkeiba_race_id"] for c in cards
-                      if not wager_exclusion_reasons(c)
+                      if not wager_exclusion_reasons(dict(c, race_date=day_key))
                       and races.trio_snapshot_kind(dict(c, race_date=day), confirmed) == "発走前取得"}
         pending = [dict(p, saved_at=confirmed.isoformat()) for p in predictions if p["race_id"] in still_open]
         count=store.write_records("integrated_predictions",pending,overwrite=False)
