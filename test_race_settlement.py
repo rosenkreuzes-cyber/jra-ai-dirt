@@ -24,55 +24,96 @@ def source_functions(filename, names, env):
     return env
 
 
+def schedule(day, meetings):
+    text=f"{day.year}年{day.month}月{day.day}日（土曜）　競馬番組"
+    for venue,kai,meet,n,h,m in meetings:
+        text+=f" {kai}回{venue}{meet}日 レース番号 レース名・条件 発走時刻 "
+        last=at(h,m,day)
+        for i in range(1,n+1):
+            start=last-dt.timedelta(minutes=30*(n-i))
+            text+=f" {i}レース 3歳以上1勝クラス 1,800（ダ）定量 {start.hour}時{start.minute:02d}分"
+    return text
+
+
+def result_page(day=dt.date(2026,12,12), venue="阪神", kai=5, meet=3,
+                n=12, h=16, m=1, trio="5-7-9 1,740円", horses=(7,9,5), suffix=""):
+    cell=lambda val:types.SimpleNamespace(get_text=lambda:str(val))
+    head=types.SimpleNamespace(find_all=lambda key:[cell(x) for x in ("着順","馬番","馬名","タイム","単勝人気")])
+    rows=[types.SimpleNamespace(find_all=lambda key,recursive=False,i=i,x=x:
+            [cell(i),cell(x),cell("馬"),cell("1:46.7"),cell(i)])
+          for i,x in enumerate(horses,1)]
+    table=types.SimpleNamespace(find=lambda key:head,find_all=lambda key:rows)
+    identity=f"{day.year}年{day.month}月{day.day}日（土曜） {kai}回{venue}{meet}日"
+    text=f"レース結果 {identity} {n}レース {identity} 発走時刻：{h}時{m:02d}分 レース結果 {n}レース 払戻金 3連複 {trio} 8番人気 {suffix}"
+    return types.SimpleNamespace(get_text=lambda *args,**kwargs:text,find_all=lambda key:[table])
+
+
 class GateTests(unittest.TestCase):
     def test_actual_final_races_normal_and_summer(self):
-        venues=[("新潟", 2, 1), ("中京", 2, 1), ("函館", 2, 1)]
-        get = Mock(side_effect=lambda url, **kw: url[-12:])
-        verify = Mock()
-        races = types.SimpleNamespace(TRIO_VENUE_CODES={"新潟":"04","中京":"07","函館":"02"},
-                mobile_browser_session=lambda:nullcontext(object()),
-                mobile_schedule_venues=lambda day,http:(venues,"test"),
-                mobile_get_soup=get,mobile_validate_race_page=verify)
-        collector = types.SimpleNamespace(post_time=lambda day,page:at(18,30,day))
-        with patch.dict(sys.modules, {"race_services":races,"collect_t10_odds":collector}):
-            for day, suffixes in [(DAY,{"04":"07","07":"07","02":"12"}),
-                                    (dt.date(2027,5,1),{"04":"12","07":"12","02":"12"})]:
-                posts=gate.final_posts(day)
-                self.assertEqual({rid[4:6]:rid[-2:] for rid in posts},suffixes)
-                self.assertTrue(all(post.date()==day for _,post in posts.values()))
-        self.assertEqual(verify.call_count,6)
+        day=dt.date(2026,12,12)
+        posts=gate.parse_schedule(schedule(day,[("中山",5,3,12,16,15),("阪神",5,3,12,16,0),("中京",4,3,12,16,25)]),day)
+        self.assertEqual(posts,{"202606050312":("中山",at(16,15,day)),
+                                "202609050312":("阪神",at(16,0,day)),
+                                "202607040312":("中京",at(16,25,day))})
+        posts=gate.parse_schedule(schedule(DAY,[("新潟",2,1,7,18,30),("中京",2,1,7,18,20),("函館",2,1,12,16,30)]),DAY)
+        self.assertEqual({rid[4:6]:rid[-2:] for rid in posts},{"04":"07","07":"07","02":"12"})
+        self.assertEqual(max(t for _,t in posts.values()),at(18,30))
+    def test_incomplete_or_wrong_day_schedule(self):
+        with self.assertRaises(gate.SettlementPending):
+            gate.parse_schedule(schedule(DAY,[("中京",2,1,6,18,30)]),DAY)
+        with self.assertRaises(gate.SettlementPending):
+            gate.parse_schedule(schedule(DAY,[("中京",2,1,7,18,30)]),DAY+dt.timedelta(days=1))
+    def test_published_result_identity_and_delay(self):
+        d=dt.date(2026,12,12);rid="202609050312"
+        self.assertEqual(gate.parse_official_final(result_page(),d,"阪神",rid),at(16,1,d))
+        self.assertEqual(gate.parse_official_final(result_page(trio="5 7 9 1,740円"),d,"阪神",rid),at(16,1,d))
+        for kwargs in ({"day":d+dt.timedelta(days=1)},{"venue":"中山"},{"n":11},
+                {"trio":"5-6-9 1,740円"},{"trio":""},{"horses":(7,7,5)},{"suffix":"審議中"}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(gate.SettlementPending):
+                gate.parse_official_final(result_page(**kwargs),d,"阪神",rid)
+    def test_official_client_and_pending(self):
+        d=dt.date(2026,12,12);rid="202609050312";posts={rid:("阪神",at(16,0,d))}
+        official=Mock();official.resolve.return_value="published";official.page.return_value=result_page()
+        with patch.dict(sys.modules,{"official_popularity":types.SimpleNamespace(Official=lambda:official)}):
+            self.assertEqual(gate.published_finals(d,posts),{rid:("阪神",at(16,1,d))})
+            official.resolve.assert_called_once_with(rid,d)
+            official.page.assert_called_once_with("published")
+            official.close.assert_called_once()
+            official.page.side_effect=RuntimeError("403 Client Error")
+            with self.assertRaisesRegex(RuntimeError,"403"):
+                gate.published_finals(d,posts)
     def test_before_and_after_actual_last(self):
-        confirm=Mock(return_value=True)
-        races=types.SimpleNamespace(result_get_final_confirmation=confirm)
         posts={"a":("中京",at(18,30)),"b":("函館",at(17,50))}
-        with patch.dict(sys.modules,{"race_services":races}), patch.object(gate,"now",return_value=at(18,39)):
-            with self.assertRaises(gate.SettlementPending):gate.verify_final(DAY,posts)
-            confirm.assert_not_called()
-        with patch.dict(sys.modules,{"race_services":races}), patch.object(gate,"now",return_value=at(18,40)):
-            self.assertEqual(gate.verify_final(DAY,posts),posts)
+        actual={"a":("中京",at(18,45)),"b":("函館",at(17,50))}
+        with patch.object(gate,"published_finals",return_value=actual) as confirm:
+            with patch.object(gate,"now",return_value=at(18,39)):
+                with self.assertRaises(gate.SettlementPending):gate.verify_final(DAY,posts)
+                confirm.assert_not_called()
+            with patch.object(gate,"now",return_value=at(18,40)):
+                with self.assertRaises(gate.SettlementPending) as err:gate.verify_final(DAY,posts)
+                self.assertEqual(err.exception.next_at,at(18,55))
+            with patch.object(gate,"now",return_value=at(18,55)):
+                self.assertEqual(gate.verify_final(DAY,posts),actual)
         self.assertEqual(confirm.call_count,2)
     def test_delay_recheck_and_pending_publication(self):
         clock=[at(17,40)]
         first={"a":("中京",at(18,30))}
         late={"a":("中京",at(18,55))}
-        confirm=Mock(side_effect=[ValueError("審議中"),True])
+        confirm=Mock(side_effect=[gate.SettlementPending("審議中"),late,late])
         sleep=Mock(side_effect=lambda sec:clock.__setitem__(0,clock[0]+dt.timedelta(seconds=sec)))
-        races=types.SimpleNamespace(result_get_final_confirmation=confirm)
-        with patch.dict(sys.modules,{"race_services":races}), patch.object(gate,"now",side_effect=lambda:clock[0]), patch.object(gate,"final_posts",side_effect=[first,late,late,late]), patch.object(gate.time,"sleep",sleep):
+        with patch.object(gate,"published_finals",confirm), patch.object(gate,"now",side_effect=lambda:clock[0]), patch.object(gate,"final_posts",return_value=first), patch.object(gate.time,"sleep",sleep):
             self.assertEqual(gate.wait_for_final(DAY),late)
-        self.assertEqual(clock[0],at(19,10))
-        self.assertEqual(confirm.call_count,2)
+        self.assertEqual(clock[0],at(19,5))
+        self.assertEqual(confirm.call_count,3)
     def test_access_limit_stops_immediately(self):
         with patch.object(gate,"verify_final",side_effect=RuntimeError("1回目 HTTP 429")) as verify, patch.object(gate.time,"sleep") as sleep:
             with self.assertRaises(RuntimeError):gate.wait_for_final(DAY)
         verify.assert_called_once(); sleep.assert_not_called()
     def test_all_venues_required(self):
-        confirm=Mock(side_effect=[True,ValueError("未確定")])
-        races=types.SimpleNamespace(result_get_final_confirmation=confirm)
-        with patch.dict(sys.modules,{"race_services":races}), patch.object(gate,"now",return_value=at(19)):
+        a={"a":("中京",at(18,30))}
+        with patch.object(gate,"published_finals",return_value=a), patch.object(gate,"now",return_value=at(19)):
             with self.assertRaises(gate.SettlementPending):
-                gate.verify_final(DAY,{"a":("中京",at(18,30)),"b":("函館",at(17,50))})
-        self.assertEqual(confirm.call_count,2)
+                gate.verify_final(DAY,{**a,"b":("函館",at(17,50))})
 
 
 class CollectorTests(unittest.TestCase):
@@ -130,19 +171,6 @@ class IntegrationGuardTests(unittest.TestCase):
         with patch.object(gate,"verify_final",side_effect=gate.SettlementPending("未確定")):
             with self.assertRaises(gate.SettlementPending):ns["refresh"](DAY)
         ns["store"].setting.assert_not_called()
-    def test_final_confirm_preserves_strict_default(self):
-        validate=Mock(return_value=("soup",None,None,None,None))
-        parse=Mock()
-        ns=dict(datetime=dt,race_key=lambda day,race:"key",_validated_result_page=validate,result_parse_public=parse)
-        source_functions("race_services.py",{"result_get_final_confirmation"},ns)
-        self.assertTrue(ns["result_get_final_confirmation"](DAY,"中京","202707020107",at(18,30)))
-        self.assertEqual(validate.call_args.kwargs,{"require_dirt":False})
-        parse.assert_called_once_with("soup", allow_refund_rows=True)
-        tree=ast.parse((ROOT/"race_services.py").read_text(encoding="utf-8"))
-        for name in ("result_select_check","_validated_result_page"):
-            fn=next(x for x in tree.body if isinstance(x,ast.FunctionDef) and x.name==name)
-            self.assertEqual(fn.args.kwonlyargs[0].arg,"require_dirt")
-            self.assertIs(fn.args.kw_defaults[0].value,True)
     def test_watcher_only_moves_premature_timeout(self):
         sample="def checkjob():\n for x in []:\n  if x:\n   if m>=1100 and not x.get('succeededCount'):flag('終了未確認')\n"
         patched=watch_patch(sample)
