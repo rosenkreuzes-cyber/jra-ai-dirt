@@ -1,5 +1,17 @@
 """Shared purchase policy for the app and scheduled predictions."""
 import itertools
+from datetime import date
+
+
+# Forward-only operation policy from the 2020–2026 course review.
+COURSE_EXCLUSION_VERSION = "course-exclusion-v1"
+COURSE_EXCLUSION_START = date(2026, 12, 19)
+COURSE_EXCLUSIONS = frozenset({
+    ("小倉", 1000), ("東京", 1300), ("阪神", 2000),
+    ("京都", 1900), ("中京", 1900),
+})
+# 東京1400m: user-confirmed release; ordinary eligibility and extra ticket remain.
+# 新潟春1800m: study candidate only; existing 新潟 exclusion is unchanged.
 
 
 def trio_wager(top4, market):
@@ -23,6 +35,16 @@ def wager_exclusion_reasons(card):
         reasons.append("ダート1700m")
     if card["course"] == "新潟":
         reasons.append("新潟")
+    course = (card["course"], card.get("target_distance"))
+    if card.get("is_dirt_race", True) and course in COURSE_EXCLUSIONS:
+        try:
+            race_day = date.fromisoformat(str(card.get("race_date", "")))
+        except (ValueError, TypeError):
+            # Do not authorize a newly excluded course with an unknown date.
+            reasons.append("開催日未確認")
+        else:
+            if race_day >= COURSE_EXCLUSION_START:
+                reasons.append(f"{course[0]}ダート{course[1]}m（7年研究除外）")
     return reasons
 
 
