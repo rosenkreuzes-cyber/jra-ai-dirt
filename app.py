@@ -184,6 +184,50 @@ def reference_box_payout(top4, result):
     return payout if set(winners) <= set(four) else 0
 
 
+def reference_four(ranking):
+    """Return four distinct, valid horse numbers from the displayed index."""
+    if not ranking or len(ranking) < 4:
+        return None
+    try:
+        four = [int(row["horse_no"]) for row in ranking[:4]]
+        if len(set(four)) == 4 and min(four) > 0:
+            return four
+    except (KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
+def race_hit_label(saved, result, ranking, exclusions):
+    """An official hit requires the original pre-post bet; references are labelled."""
+    if not result:
+        return ""
+    if is_purchase_prediction(saved):
+        return "3連複的中" if confirmed_hit(saved, result) else ""
+    if saved:
+        four = saved.get("top4")
+        label = "研究用BOX的中" if exclusions else "参考BOX的中"
+    else:
+        four = reference_four(ranking)
+        label = "研究用BOX的中（確定予想なし）" if exclusions else "参考BOX的中（確定予想なし）"
+    return label if four and reference_box_payout(four, result) else ""
+
+
+def prediction_pending_reason(record, rid, race_date, stale=False):
+    """Show the actual archived collector status without implying a forecast exists."""
+    if stale:
+        return "保存先の更新確認に失敗（再確認してください）"
+    if not record:
+        return "発走10分前データ未確認"
+    if record.get("prediction") and staged_prediction(record, rid, race_date) is None:
+        return "自動確定記録の開催日・発走前時刻を検証できません"
+    status = str(record.get("prediction_status") or "").strip()
+    if status and status != "自動確定":
+        return "自動収集時の記録：" + status
+    if status == "自動確定":
+        return "自動確定の状態記録あり・買い目本体未確認"
+    return "10分前オッズあり・事前の確定予想なし（理由未記録）"
+
+
 def cumulative_reference_rows(days, results, score_fn, exclusion_fn, on_progress=None):
     """Replay all saved result dates using saved cards, not the date selector."""
     cards_by_id = {}
@@ -285,7 +329,7 @@ def refresh_race_odds(card, snapshots):
             st.warning(f"{label}の更新に失敗しました。{exc}")
 
 
-def show_race_odds(bets, trio, research_only=False):
+def show_race_odds(bets, trio, research_only=False, reference_only=False):
     """Display only the selected trio combinations directly above the index table."""
     combinations = (trio or {}).get("combinations", {})
     buy_lines = []
@@ -294,7 +338,8 @@ def show_race_odds(bets, trio, research_only=False):
         odds = combinations.get(key, {}).get("odds")
         buy_lines.append(f"{key}（{odds:g}倍）" if odds is not None else f"{key}（未取得）")
     if buy_lines:
-        label = "研究用4頭BOXの3連複オッズ" if research_only else "買い目の3連複オッズ"
+        label = ("参考BOXの3連複オッズ（確定買い目ではありません）" if reference_only else
+                 "研究用4頭BOXの3連複オッズ" if research_only else "買い目の3連複オッズ")
         st.write(f"**{label}**　" + " ／ ".join(buy_lines))
     if trio and trio.get("observed"):
         st.caption(f"3連複取得 {trio['observed'][11:19]} JST ｜ {trio['timing']}")
@@ -371,8 +416,12 @@ def acquire():
 
 
 action("出走表・過去成績を取得", acquire)
+refresh_saved = st.button("保存済み確定予想・結果を再確認", key=f"refresh_confirmed:{day_key}")
 try:
-    bundle, stale_bundle = display_cache.load(day_key, force=st.session_state.pop(f"refresh:{day_key}", False))
+    refresh_requested = st.session_state.pop(f"refresh:{day_key}", False)
+    bundle, stale_bundle = display_cache.load(day_key, force=refresh_saved or refresh_requested)
+    if refresh_saved and not stale_bundle:
+        st.caption("保存済み予想・結果を再確認しました（予想の新規作成はしていません）")
     if not st.session_state.get(f"unsaved:{day_key}"):
         st.session_state[day_key] = bundle["cards"]
     if stale_bundle:
@@ -517,12 +566,9 @@ if cards:
             score_error = exc
         if result:
             try:
-                if is_purchase_prediction(saved):
-                    if confirmed_hit(saved, result):
-                        race_label = f"🎯 {race_label}　3連複的中"
-                elif saved and saved.get("top4") and reference_box_payout(saved["top4"], result):
-                    label = "研究用BOX的中" if exclusions else "参考BOX的中"
-                    race_label = f"🎯 {race_label}　{label}"
+                hit_label = race_hit_label(saved, result, ranking, exclusions)
+                if hit_label:
+                    race_label = f"🎯 {race_label}　{hit_label}"
             except (KeyError, TypeError, ValueError) as exc:
                 st.warning(f"{c['race_name']} 的中判定保留：{exc}")
         with race_list.expander(race_label):
@@ -560,18 +606,27 @@ if cards:
                         extra_fields = course_extra_fields(c, ranking, bets, unit, automatic,
                             course_extra_enabled(c["race_date"], store.setting("JRA_COURSE_EXTRA")))
                     except Exception as pending:
-                        # Display-only reference; never manufacture a T-10 record.
-                        if (not automatic and not result and not stale_bundle
-                                and start is not None and now() < start
-                                and ranking and len(ranking) >= 4):
-                            preview_four = [int(row["horse_no"]) for row in ranking[:4]]
+                        # Display-only reference, including completed races. Do not invent
+                        # a stage12 forecast from today's score or count it as confirmed.
+                        preview_four = reference_four(ranking)
+                        if result or stale_bundle:
+                            st.warning("確定予想なし・採点保留　" +
+                                       prediction_pending_reason(automatic, rid, day_key, stale_bundle))
+                        else:
+                            st.warning(f"採点保留　{pending}")
+                            if automatic:
+                                st.caption(prediction_pending_reason(automatic, rid, day_key))
+                        if preview_four:
                             preview_bets = list(itertools.combinations(sorted(preview_four), 3))
-                            st.info("暫定予想（指数上位4頭・参考BOX）　" + "・".join(map(str, preview_four)))
-                            st.caption("第12段階の確定買い目は発走10分前データ確認後に表示します。暫定予想は確定保存・採点の対象外です。")
-                            show_race_odds(preview_bets, trio, research_only=not eligible)
-                        st.warning(f"採点保留　{pending}")
+                            prefix = "事後参考" if result or (start is not None and now() >= start) else "暫定参考"
+                            st.info(f"{prefix}（指数上位4頭BOX）　" + "・".join(map(str, preview_four)))
+                            st.caption("第12段階の確定買い目とは異なります。確定保存・確定成績の集計対象外です。")
+                            show_race_odds(preview_bets, trio, reference_only=True)
                         if result:
                             show_race_result(c, result)
+                            if preview_four:
+                                paid = reference_box_payout(preview_four, result)
+                                st.write(f"参考4頭BOXの払戻　**{paid:,}円**（各100円・事後参考）")
                         st.dataframe(ranking_table(ranking, set(result["top3"]) if result else set(), c, win),
                                      hide_index=True, column_config={
                                          "人気": st.column_config.NumberColumn(format="%d位"),
@@ -743,3 +798,4 @@ def show_totals():
         st.caption("発走前確定予想は確認できていません。上の参考成績とは混合しません。")
 
 action("長期成績を表示",show_totals)
+
