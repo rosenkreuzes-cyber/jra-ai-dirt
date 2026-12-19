@@ -446,6 +446,35 @@ if cards:
     rankings_changed = False
     ordered = [(races.race_post_time(card), card) for card in cards]
     ordered.sort(key=lambda item: (item[0] or dt.time.max, item[1]["course"], item[1]["race_no"]))
+
+    # Display-only alerts: no prediction or Drive writes, no full-page polling.
+    @st.fragment(run_every=15)
+    def race_start_alerts():
+        current = now()
+        if day != current.date():
+            return
+        enabled = st.checkbox("購入対象レースの発走10分前通知", value=True,
+                              key=f"t10_alert_enabled:{day_key}")
+        if not enabled:
+            return
+        notified = st.session_state.setdefault(f"t10_alert_seen:{day_key}", set())
+        for post, card in ordered:
+            if post is None or wager_exclusion_reasons(dict(card, race_date=day_key)):
+                continue
+            rid = card["netkeiba_race_id"]
+            if rid in saved_results:
+                continue
+            start_at = dt.datetime.combine(day, post, tzinfo=races.TRIO_JST)
+            seconds = (start_at - current).total_seconds()
+            if 0 < seconds <= 600:
+                key = (rid, start_at.isoformat())
+                message = f"{card['race_name']}　{post:%H:%M}発走（残り約{math.ceil(seconds / 60)}分）"
+                if key not in notified:
+                    st.toast(message, icon="🔔")
+                    notified.add(key)
+                st.warning(message + "　買い目・最新オッズを確認してください")
+    race_start_alerts()
+
     for post_time, c in ordered:
         start_label = post_time.strftime("%H:%M") if post_time is not None else "発走時刻未確認"
         exclusions = wager_exclusion_reasons(dict(c, race_date=day_key))
