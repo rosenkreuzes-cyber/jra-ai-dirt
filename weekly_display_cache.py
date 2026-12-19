@@ -112,7 +112,28 @@ def valid(value, day):
         date = _day(day)
         card_ids = {str(c["netkeiba_race_id"]) for c in value.get("cards", [])}
         settled = bool(card_ids) and card_ids <= set(value.get("results", {}))
-        if date <= current.date() and settled and value.get("complete_cards") and not value.get("stage_error"):
+        # A complete result list is not proof of complete predictions. Refresh
+        # recent settled days normally while T-10 records lack confirmed bets.
+        odds_ids = set(value.get("odds", {})) | set(value.get("staged", {}))
+        predicted = set(value.get("predictions", {}))
+        for rid, record in value.get("staged", {}).items():
+            p = record.get("prediction")
+            if not isinstance(p, dict):
+                continue
+            try:
+                saved_at = dt.datetime.fromisoformat(p["saved_at"])
+                post = dt.datetime.fromisoformat(record["scheduled_post"])
+                if (str(record.get("race_id")) == str(rid) == str(p.get("race_id"))
+                        and str(record.get("race_date")) == str(day) == str(p.get("race_date"))
+                        and saved_at.tzinfo and post.tzinfo
+                        and post.date() == date and saved_at < post):
+                    predicted.add(rid)
+            except (KeyError, TypeError, ValueError):
+                continue
+        pending = bool(card_ids & odds_ids - predicted)
+        recent_pending = pending and 0 <= (current.date()-date).days <= 7
+        if (date <= current.date() and settled and value.get("complete_cards")
+                and not value.get("stage_error") and not recent_pending):
             next_sat = (next_day(date) if date >= dt.date(2026,12,27) and date < dt.date(2027,12,28)
                         else date + dt.timedelta(days=(5-date.weekday()) % 7 or 7))
             until = dt.datetime.combine(next_sat, dt.time.min, tzinfo=JST)
@@ -218,3 +239,4 @@ def cached_ranking(bundle, card, version):
 
 def remember_ranking(bundle, card, version, ranking, through):
     bundle.setdefault("rankings", {})[ranking_key(card, version)] = [ranking, through]
+
