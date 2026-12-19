@@ -14,6 +14,7 @@ from integrated_index import MODEL_PATH, score
 from release171 import load_selection
 from annual_policy import planned
 from race_settlement import access_limited
+from prepost_going import complete as complete_prepost_going, confirmed as confirmed_prepost_going
 from wager_policy import wager_exclusion_reasons, course_extra_enabled, course_extra_fields
 
 MINUTE = dt.timedelta(minutes=1)
@@ -90,7 +91,9 @@ def capture(day, expected, race_id):
         if card.get("target_going") and card.get("going_source") and "事後" not in card["going_source"]:
             if not card.get("going_checked_at"):
                 card["going_checked_at"] = checked_at.isoformat()
+            card["going_source_url"] = f"https://race.netkeiba.com/race/shutuba.html?race_id={race_id}"
         record["card"] = card
+        record["prediction_status"] = "馬場確認・採点待ち"
         for field in ("target_going", "going_source", "going_checked_at", "going_observed_at", "going_source_url"):
             if field in card:
                 record[field] = card[field]
@@ -339,7 +342,7 @@ def run(day, archive_only=False):
             batch = [(due, race_id)]
             while queue and queue[0][0] <= now():
                 batch.append(heapq.heappop(queue))
-            changed = False
+            captured = []
             with ThreadPoolExecutor(max_workers=3) as pool:
                 futures = [(rid, pool.submit(capture, day, when, rid)) for when, rid in batch]
                 for rid, future in futures:
@@ -351,19 +354,32 @@ def run(day, archive_only=False):
                     if reschedule:
                         heapq.heappush(queue, reschedule)
                     if record:
-                        if record.get("card"):
-                            cards[rid] = record["card"]
-                            try:
-                                record["prediction"] = make_prediction(record, registry)
-                                record["prediction_status"] = "自動確定"
-                            except Exception as exc:
-                                record["prediction_status"] = f"採点保留 {exc}"
-                                print(f"{rid} {record['prediction_status']}", flush=True)
                         records[rid] = record
-                        changed = True
+                        captured.append((rid, record))
                         print(f"単勝・3連複取得 {rid} {record['trio']['observed']}", flush=True)
-            if changed:
+            if captured:
+                # Persist original odds before potentially slow going inquiries or scoring.
                 store.save_t10_stage(session, bucket, day, records)
+                to_score = [record for _,record in captured if record.get("card")]
+                try:
+                    complete_prepost_going(to_score, races, now)
+                except Exception as exc:
+                    print("PREPOST_GOING_BATCH_ERROR",type(exc).__name__,str(exc)[:150],flush=True)
+                for rid, record in captured:
+                    if not record.get("card"):
+                        continue
+                    cards[rid] = record["card"]
+                    try:
+                        if not confirmed_prepost_going(record, races, now):
+                            raise ValueError("未確認：馬場（出走表・当日馬場情報・JRA照合）")
+                        record["prediction"] = make_prediction(record, registry)
+                        record["prediction_status"] = "自動確定"
+                        print("PREPOST_PREDICTION_SAVED",rid,record["prediction"]["saved_at"],flush=True)
+                    except Exception as exc:
+                        record["prediction_status"] = f"採点保留 {exc}"
+                        print(f"{rid} {record['prediction_status']}", flush=True)
+                    # Preserve the recovered going and prediction even if the next race fails.
+                    store.save_t10_stage(session, bucket, day, records)
         for rid, record in records.items():
             if record.get("card"):
                 cards.setdefault(rid, record["card"])
@@ -437,3 +453,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
