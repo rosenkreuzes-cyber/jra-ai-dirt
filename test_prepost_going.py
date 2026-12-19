@@ -6,7 +6,8 @@ import re
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock,patch
+import jra_current_going as official
 import prepost_going as fix
 
 JST=dt.timezone(dt.timedelta(hours=9))
@@ -39,15 +40,17 @@ def real_helpers():
          "TRIO_VENUE_CODES":{"中京":"07","中山":"06","阪神":"09"}}
     exec(compile(tree,str(path),"exec"),env)
     r=SimpleNamespace(**{n:env[n] for n in wanted},TRIO_JST=JST)
-    r.jm_public_get_soup=Mock(return_value=object())
-    r.going_netkeiba_track=Mock(return_value={"07":("稍重",(TARGET-dt.timedelta(minutes=5)).isoformat()),
-                                           "06":("重",(TARGET-dt.timedelta(minutes=1)).isoformat())})
-    r.going_jra_site=Mock(return_value={})
     return r
 
 
 class Tests(unittest.TestCase):
-    def setUp(self): self.r=real_helpers(); self.clock=lambda:CHECK
+    def setUp(self):
+        self.r=real_helpers(); self.clock=lambda:CHECK
+        self.source=Mock(return_value={
+            RID:("稍重","JRA 開催お知らせ",None,official.NOTICE,CHECK),
+            "202606050502":("重","JRA 開催お知らせ",None,official.NOTICE,CHECK)})
+        patcher=patch.object(fix,"read_current",self.source)
+        patcher.start();self.addCleanup(patcher.stop)
     def test_missing_going_recovers_and_preserves_markets(self):
         row=fixture();before=copy.deepcopy(row)
         self.assertEqual(fix.complete([row],self.r,self.clock),1)
@@ -57,45 +60,44 @@ class Tests(unittest.TestCase):
         self.assertEqual(row["going_checked_at"],CHECK.isoformat())
         self.assertEqual(row["win"],before["win"]);self.assertEqual(row["trio"],before["trio"])
         self.assertEqual(row["target_at"],before["target_at"])
-        self.r.going_jra_site.assert_not_called()
+        self.source.assert_called_once()
     def test_batch_distinct_venues(self):
         a=fixture();b=fixture("202606050502","中山",2)
         self.assertEqual(fix.complete([a,b],self.r,self.clock),2)
         self.assertEqual((a["target_going"],b["target_going"]),("稍重","重"))
-        self.r.jm_public_get_soup.assert_called_once()
+        self.source.assert_called_once()
     def test_direct_read_no_network(self):
         a=fixture();a["card"].update(target_going="良",going_source="netkeiba 出馬表",
             going_checked_at=TARGET.isoformat(),going_source_url="https://race.netkeiba.com/race/shutuba.html?race_id="+RID)
         self.assertEqual(fix.complete([a],self.r,self.clock),1)
-        self.r.jm_public_get_soup.assert_not_called()
-    def test_jra_fallback(self):
-        a=fixture();self.r.jm_public_get_soup.side_effect=RuntimeError("HTTP 403")
-        self.r.going_jra_site.return_value={RID:("重","JRA 開催お知らせ",(CHECK-dt.timedelta(minutes=1)).isoformat(),
-                                               "https://www.jra.go.jp/JRADB/accessI.html",CHECK)}
-        self.assertEqual(fix.complete([a],self.r,self.clock),1)
-        self.assertEqual(a["target_going"],"重")
+        self.source.assert_not_called()
+    def test_source_denied(self):
+        a=fixture();self.source.side_effect=RuntimeError("HTTP 403")
+        self.assertEqual(fix.complete([a],self.r,self.clock),0)
+        self.assertIsNone(a["target_going"])
+        self.source.assert_called_once()
     def test_no_guess(self):
-        a=fixture();self.r.going_netkeiba_track.return_value={}
+        a=fixture();self.source.return_value={}
         self.assertEqual(fix.complete([a],self.r,self.clock),0)
         self.assertFalse(fix.confirmed(a,self.r,self.clock))
         self.assertIsNone(a["target_going"])
     def test_after_post(self):
         a=fixture();self.assertEqual(fix.complete([a],self.r,lambda:POST),0)
-        self.r.jm_public_get_soup.assert_not_called()
+        self.source.assert_not_called()
         self.assertFalse(fix.confirmed(a,self.r,lambda:POST))
     def test_old_or_future_obs(self):
         for when in [TARGET-dt.timedelta(days=1),CHECK+dt.timedelta(seconds=1)]:
-            a=fixture();self.r.going_netkeiba_track.return_value={"07":("稍重",when.isoformat())}
+            a=fixture();self.source.return_value={RID:("稍重","JRA 開催お知らせ",when.isoformat(),official.NOTICE,CHECK)}
             self.assertEqual(fix.complete([a],self.r,self.clock),0)
             self.assertFalse(fix.confirmed(a,self.r,self.clock))
     def test_wrong_race(self):
         a=fixture();a["card"]["race_no"]=3
         self.assertEqual(fix.complete([a],self.r,self.clock),0)
-        self.r.jm_public_get_soup.assert_not_called()
+        self.source.assert_not_called()
     def test_late_source_response(self):
         a=fixture();clock=[CHECK]
-        def slow(*args):clock[0]=POST;return object()
-        self.r.jm_public_get_soup.side_effect=slow
+        def slow(*args):clock[0]=POST;return {RID:("稍重","JRA 開催お知らせ",None,official.NOTICE,POST)}
+        self.source.side_effect=slow
         self.assertEqual(fix.complete([a],self.r,lambda:clock[0]),0)
         self.assertFalse(fix.confirmed(a,self.r,lambda:clock[0]))
     def test_collector_saves_snapshot_before_going_and_score(self):
@@ -104,6 +106,53 @@ class Tests(unittest.TestCase):
         run=s[s.index("def run(day"):s.index("def audit_history")]
         self.assertLess(run.index("store.save_t10_stage(session, bucket, day, records)"),run.index("complete_prepost_going(to_score"))
         self.assertLess(run.index("confirmed_prepost_going(record, races, now)"),run.index("make_prediction(record, registry)"))
+
+MENU_HTML="""<a href="#" onclick="doAction('/JRADB/accessI.html','pw01ide01/4F');return false;">開催お知らせ</a>"""
+def notice():
+    cells=[]
+    for dirt in ("重","不良","稍重"):
+        cells.append(f'<td><ul><li><span class="inner"><span class="cap turf">芝</span><span class="main">良</span></span></li><li><span class="inner"><span class="cap dirt">ダート</span><span class="main">{dirt}</span></span></li></ul></td>')
+    return """<h1>今週の開催お知らせ</h1><div class="kaisai_info_unit"><h2>12月19日（土曜）　開催情報</h2>
+    <div class="weather_block mt20"><table class="basic simple fixed"><caption><div>現在の天候・馬場状態</div></caption>
+    <thead><tr><th>競馬場</th><th>中山</th><th>阪神</th><th>中京</th></tr></thead>
+    <tbody><tr class="weather"><th>天候</th><td>晴</td><td>曇</td><td>晴</td></tr><tr class="baba"><th>馬場</th>"""+''.join(cells)+"""</tr></tbody></table></div>
+    <table><caption>5回中山5日</caption></table><table><caption>5回阪神5日</caption></table><table><caption>4回中京5日</caption></table></div>
+    <div class="kaisai_info_unit"><h2>12月20日（日曜）　開催情報</h2><table><caption>5回中山6日</caption></table></div>"""
+RIDS=[RID,"202606050502","202609050501"]
+
+class OfficialTests(unittest.TestCase):
+    def test_menu_token(self):
+        self.assertEqual(official.menu_token(MENU_HTML),"pw01ide01/4F")
+    def test_current_table(self):
+        self.assertEqual(official.parse_notice(notice(),DAY,official.expected_meetings(RIDS)),{"中山":"重","阪神":"不良","中京":"稍重"})
+    def test_wrong_meeting(self):
+        self.assertNotIn("中京",official.parse_notice(notice().replace("4回中京5日","4回中京4日"),DAY,official.expected_meetings(RIDS)))
+    def test_next_day(self):
+        with self.assertRaises(ValueError):
+            official.parse_notice(notice(),DAY+dt.timedelta(days=1),official.expected_meetings(RIDS))
+    def test_turf_not_dirt(self):
+        self.assertEqual(official.parse_notice(notice().replace(">ダート<",">芝<"),DAY,official.expected_meetings(RIDS)),{})
+    def test_wrong_column(self):
+        with self.assertRaises(ValueError):
+            official.parse_notice(notice().replace("<th>阪神</th>","<th>中山</th>"),DAY,official.expected_meetings(RIDS))
+    def test_post_navigation(self):
+        def response(url,html):
+            return SimpleNamespace(url=url,headers={},content=html.encode(),raise_for_status=lambda:None)
+        http=Mock()
+        http.get.return_value=response(official.MENU,MENU_HTML)
+        http.post.return_value=response(official.NOTICE,notice())
+        session=Mock();session.__enter__=Mock(return_value=http);session.__exit__=Mock(return_value=False)
+        result=official.read_current(DAY,RIDS,lambda:CHECK,lambda:session)
+        http.get.assert_called_once_with(official.MENU,timeout=(5,12))
+        http.post.assert_called_once_with(official.NOTICE,data={"cname":"pw01ide01/4F"},timeout=(5,12))
+        self.assertEqual(result[RID],("稍重","JRA 開催お知らせ",None,official.NOTICE,CHECK))
+        self.assertEqual(len(result),3)
+        http.post.return_value.raise_for_status=Mock(side_effect=RuntimeError("HTTP 403"))
+        with self.assertRaises(RuntimeError):official.read_current(DAY,RIDS,lambda:CHECK,lambda:session)
+        self.assertEqual(http.post.call_count,2)
+    def test_stale_response(self):
+        response=SimpleNamespace(url=official.NOTICE,headers={"Age":"301"},content=b"",raise_for_status=lambda:None)
+        with self.assertRaises(ValueError):official.checked_response(response,"/JRADB/accessI.html",CHECK)
 
 if __name__=="__main__":
     unittest.main()
