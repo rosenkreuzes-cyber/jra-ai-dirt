@@ -1,6 +1,7 @@
 """Pre-post going recovery. Never alter T-10 odds or use a result page."""
 import datetime as dt
 from urllib.parse import urlsplit
+from jra_current_going import read_current
 
 FIELDS=("target_going","going_source","going_checked_at","going_observed_at","going_source_url")
 
@@ -87,7 +88,7 @@ def apply_reading(record,probe,start,target,reading,races,now):
 
 
 def complete(records,races,now):
-    """One venue/date track request after preserving the odds, JRA for remaining races."""
+    """Read the official current track table after preserving the odds."""
     pending={}
     confirmed=0
     for record in records:
@@ -112,30 +113,12 @@ def complete(records,races,now):
     if not pending:
         return confirmed
     day=now().astimezone(races.TRIO_JST).date()
-    url=f"https://race.netkeiba.com/race/track.html?kaisai_date={day:%Y%m%d}"
-    track={}
-    try:
-        soup=races.jm_public_get_soup(url)
-        checked=now()
-        track=races.going_netkeiba_track(soup,day,checked)
-        print("PREPOST_GOING_TRACK",day,sorted(track),flush=True)
-    except Exception as exc:
-        print("PREPOST_GOING_TRACK_ERROR",day,type(exc).__name__,str(exc)[:150],flush=True)
-    for rid,(record,probe,start,target) in list(pending.items()):
-        if rid[4:6] not in track or now()>=start:
-            continue
-        label,observed=track[rid[4:6]]
-        reading=(label,"netkeiba 当日ダート馬場",observed,url,checked)
-        if apply_reading(record,probe,start,target,reading,races,now):
-            confirmed+=1;del pending[rid]
-    by_venue={}
-    for rid,(record,probe,start,target) in pending.items():
-        if now()<start:
-            by_venue.setdefault(probe["course"],[]).append((rid,probe))
     official={}
-    if by_venue:
+    active=[rid for rid,(_,_,start,_) in pending.items() if now()<start]
+    if active:
         try:
-            official=races.going_jra_site(by_venue,now())
+            official=read_current(day,active,now)
+            print("PREPOST_GOING_JRA_NOTICE",day,sorted(official),flush=True)
         except Exception as exc:
             print("PREPOST_GOING_JRA_ERROR",day,type(exc).__name__,str(exc)[:150],flush=True)
     for rid,(record,probe,start,target) in pending.items():
