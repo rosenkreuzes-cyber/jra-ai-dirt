@@ -10,7 +10,7 @@ REPO=f"{REGION}-docker.pkg.dev/{PROJECT}/jra-odds/collector"
 OLD=REPO+"@sha256:2540cedc096b56f0f63e9d135ffce4cf1afa3cea3c681984f0a2bbf602a4f137"
 OLD_WATCH=REPO+"@sha256:f0ec77e8a791da47f5fb923f84117592d1117427ba32c23896eb034a9dda508f"
 RAW="https://raw.githubusercontent.com/rosenkreuzes-cyber/jra-ai-dirt/"
-FILES=("collect_t10_odds.py","prepost_going.py","test_prepost_going.py")
+FILES=("collect_t10_odds.py","jra_current_going.py","prepost_going.py","test_prepost_going.py")
 GATE=Path("prepost_going_gate.json")
 JST=ZoneInfo("Asia/Tokyo")
 NAMES=(*SCHEDULES,RETRY_SCHED)
@@ -48,30 +48,11 @@ for rid,r in sorted(rows.items()):
     c=r.get("card") or {}
     print("PREPOST_DIAG_ORIGINAL",rid,c.get("target_going"),r.get("prediction_status"),flush=True)
 # Retrospective source-access check ONLY. Do not feed these post-race observations to a model.
-observed={}
-try:
-    url=f"https://race.netkeiba.com/race/track.html?kaisai_date={day:%Y%m%d}"
-    soup=races.jm_public_get_soup(url)
-    at=dt.datetime.now(races.TRIO_JST)
-    observed=races.going_netkeiba_track(soup,day,at)
-    print("PREPOST_DIAG_TRACK_ACTUAL",observed,flush=True)
-except Exception as exc:
-    print("PREPOST_DIAG_TRACK_ERROR",type(exc).__name__,str(exc)[:150],flush=True)
-if expected-set(observed) and dt.datetime.now(races.TRIO_JST).date()==day:
-    grouped={}
-    for rid,r in sorted(rows.items()):
-        if rid[4:6] in observed or not r.get("card"):continue
-        c=dict(r["card"],race_date=day)
-        if not grouped.get(c["course"]):
-            grouped[c["course"]]=[(rid,c)]
-    try:
-        for rid,v in races.going_jra_site(grouped,dt.datetime.now(races.TRIO_JST)).items():
-            if v and races.going_normalize(v[0]):
-                observed[rid[4:6]]=(v[0],v[2])
-        print("PREPOST_DIAG_JRA_ACTUAL",observed,flush=True)
-    except Exception as exc:
-        print("PREPOST_DIAG_JRA_ERROR",type(exc).__name__,str(exc)[:150],flush=True)
-assert expected<=set(observed),"現実の馬場供給元を全3場確認できません。配備を停止します。"
+from jra_current_going import read_current
+actual=read_current(day,list(rows),lambda:dt.datetime.now(races.TRIO_JST))
+observed={rid[4:6]:v[0] for rid,v in actual.items()}
+print("PREPOST_DIAG_JRA_NOTICE_ACTUAL",observed,flush=True)
+assert expected<=set(observed),"JRA公式開催お知らせの馬場供給元を全3場確認できません。配備を停止します。"
 print("PREPOST_DIAG_REAL_SOURCE_OK",sorted(observed),flush=True)
 # The actual model remains hash-pinned. Only import/read it, never score a completed race.
 version,select=release.load_selection(day.isoformat())
@@ -114,15 +95,49 @@ def preflight():
     return jobs,{n:ss[n] for n in NAMES},retry
 
 
+def source_probe(commit,suffix):
+    # Test the public official route using the existing production image.
+    # No database access, no odds replay, no update to production or its schedules.
+    script=fetch(commit,"jra_current_going.py").decode("utf-8")+"""
+day=dt.date(2026,12,19)
+rids=["202606050501","202607040501","202609050501"]
+print("PREPOST_JRA_SOURCE_PROBE_START",day,flush=True)
+try:
+    readings=read_current(day,rids,lambda:dt.datetime.now(JST))
+    values={rid[4:6]:v[0] for rid,v in readings.items()}
+    print("PREPOST_JRA_SOURCE_PROBE_ACTUAL",values,flush=True)
+    assert set(values)=={"06","07","09"},"JRA公式馬場全3場未確認"
+except Exception as exc:
+    print("PREPOST_JRA_SOURCE_PROBE_FAILED",type(exc).__name__,str(exc)[:240],flush=True)
+    raise
+print("PREPOST_JRA_SOURCE_PROBE_OK",flush=True)
+"""
+    name="jra-prepost-source-"+suffix
+    probe=job(WATCH)
+    c=container(probe)
+    c["command"]=["python"];c["args"]=["-c",script]
+    task(probe)["maxRetries"]=0
+    replace(probe,name)
+    execution=sp.run(cmd("run","jobs","execute",name,"--wait"))
+    logs=sp.check_output(["gcloud","logging","read",
+        f'resource.type="cloud_run_job" AND resource.labels.job_name="{name}"',
+        "--project",PROJECT,"--freshness=2h","--limit=50","--order=asc","--format=value(textPayload)"],text=True)
+    print(logs,flush=True)
+    execution.check_returncode();success(name)
+    print("PREPOST_JRA_SOURCE_PROBE_VERIFIED",name,flush=True)
+
+
 def build(commit):
     require(re.fullmatch(r"[0-9a-f]{40}",commit)!=None,"Supply full verified commit SHA")
     jobs,ss,retry=preflight()
+    GATE.unlink(missing_ok=True)
     suffix=dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S")
+    source_probe(commit,suffix)
     collector,watch=(REPO+":prepost-going-"+x+"-"+suffix for x in ("collector","watch"))
     with tempfile.TemporaryDirectory() as d:
         p=Path(d)
         for n in FILES:(p/n).write_bytes(fetch(commit,n))
-        checks="RUN cd /app && python -m py_compile collect_t10_odds.py prepost_going.py && python -m unittest -v test_prepost_going test_race_settlement test_course_extra test_course_exclusion\n"
+        checks="RUN cd /app && python -m py_compile collect_t10_odds.py prepost_going.py jra_current_going.py && python -m unittest -v test_prepost_going test_race_settlement test_course_extra test_course_exclusion\n"
         copy="COPY "+" ".join(FILES)+" /app/\n"
         for variant,base in (("collector",OLD),("watch",OLD_WATCH)):
             (p/("Dockerfile."+variant)).write_text("FROM "+base+"\n"+copy+checks)
